@@ -22,9 +22,8 @@ public class FileStreamer {
 
     /**
      * Stream the content of a given file to a given output stream.
-     *
      * @param file The file to be streamed
-     * @param out  The output stream into which the content is streamed. The stream will not be closed.
+     * @param out The output stream into which the content is streamed. The stream will not be closed.
      * @return The number of transferred bytes.
      * @throws IOException
      */
@@ -55,8 +54,7 @@ public class FileStreamer {
 
     /**
      * Stream the content of a given input stream into a file.
-     *
-     * @param in   The input stream from which the content is read. The stream will not be closed!
+     * @param in The input stream from which the content is read. The stream will not be closed!
      * @param file The file that will be created and overwritten, if it exists!
      * @return The number of transferred bytes.
      * @throws IOException
@@ -87,7 +85,7 @@ public class FileStreamer {
     }
 
     private static long pipeBlobStream(InputStream in, OutputStream out, int bufsize)
-            throws IOException {
+        throws IOException {
         long size = 0L;
         byte[] buf = new byte[bufsize];
         int bytesRead;

@@ -1,41 +1,44 @@
 package com.giraone.s3.objectstore.testloader;
 
-import com.amazonaws.AmazonServiceException;
-import com.amazonaws.services.s3.AmazonS3;
-import com.amazonaws.services.s3.model.*;
-import com.codahale.metrics.Timer;
 import com.giraone.s3.objectstore.authentication.Authenticator;
 import com.giraone.s3.objectstore.config.ObjectStorageEnvironment;
+import com.giraone.s3.objectstore.smoketest.SmokeTesterS3;
 import com.giraone.s3.objectstore.testdata.DocumentMetaData;
 import com.giraone.s3.objectstore.testdata.TestConfig;
+import io.micrometer.core.instrument.Timer;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.ListObjectsRequest;
+import software.amazon.awssdk.services.s3.model.ListObjectsResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+import software.amazon.awssdk.services.s3.model.S3Object;
 
-import java.io.ByteArrayInputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 
 public class ObjectStoreTestLoaderS3 extends ObjectStoreTestLoaderBase {
 
-    private ThreadLocal<AmazonS3> objectStorageService = new ThreadLocal<>();
+    private final ThreadLocal<S3Client> objectStorageService = new ThreadLocal<>();
 
     private ObjectStoreTestLoaderS3() {
         super();
     }
 
-    private AmazonS3 getObjectStorageService() {
+    private S3Client getObjectStorageService() {
         if (this.objectStorageService.get() == null) {
             this.objectStorageService.set(this.init());
         }
         return this.objectStorageService.get();
     }
 
-    private AmazonS3 init() {
+    private S3Client init() {
         if (this.env == null) {
             throw new IllegalStateException("init() called without valid environment!");
         }
-        return Authenticator.init(this.env);
+        return Authenticator.s3Client(this.env);
     }
 
     String createDocument(String rootContainerName, String objectPath, File jsonFile, File pdfFile) {
@@ -56,23 +59,25 @@ public class ObjectStoreTestLoaderS3 extends ObjectStoreTestLoaderBase {
 
         Map<String, String> objectMetaDataMap = this.buildObjectMetaData(metaData);
 
-        final Timer.Context context = monitorDocumentUpload.time();
-
-        ObjectMetadata objectMetadata = new ObjectMetadata();
-        objectMetadata.setContentType("application/pdf");
-        objectMetadata.setContentLength(pdfFile.length());
-        objectMetadata.setUserMetadata(objectMetaDataMap);
+        final Timer.Sample sample = Timer.start(metrics);
 
         String eTag;
-        try (FileInputStream in = new FileInputStream(pdfFile)) {
-            PutObjectResult result = getObjectStorageService().putObject(
-                    new PutObjectRequest(this.testConfig.getBucketName(), prefixWithBucket(rootContainerName + "/" + objectPath + "/" + objectName), in, objectMetadata));
-            eTag = result.getETag();
-        } catch (IOException e) {
+        try {
+            PutObjectResponse result = getObjectStorageService().putObject(
+                PutObjectRequest.builder()
+                    .bucket(this.testConfig.getBucketName())
+                    .key(prefixWithBucket(rootContainerName + "/" + objectPath + "/" + objectName))
+                    .contentType("application/pdf")
+                    .contentLength(pdfFile.length())
+                    .metadata(objectMetaDataMap)
+                    .build(),
+                RequestBody.fromFile(pdfFile));
+            eTag = result.eTag();
+        } catch (AwsServiceException e) {
             e.printStackTrace();
             return null;
         } finally {
-            context.stop();
+            sample.stop(monitorDocumentUpload);
         }
 
         return eTag;
@@ -85,38 +90,31 @@ public class ObjectStoreTestLoaderS3 extends ObjectStoreTestLoaderBase {
 
         printState(" createContainer START " + containerIndex + " " + containerName);
 
-        final Timer.Context context = monitorContainerCreation.time();
+        final Timer.Sample sample = Timer.start(metrics);
 
         try {
-            ObjectMetadata objectMetadata = new ObjectMetadata();
-            objectMetadata.setContentType("application/directory");
-            objectMetadata.setContentLength(0);
-
-            PutObjectRequest objectRequest;
-            try (ByteArrayInputStream nullStream = new ByteArrayInputStream(new byte[0])) {
-                objectRequest = new PutObjectRequest(testConfig.getBucketName(),
-                        prefixWithBucket(rootContainer + "/" + containerName + "/"), nullStream, objectMetadata);
-            } catch (IOException e) {
-                e.printStackTrace();
-                resultInfo.addContainerResultError(-1, e.getMessage());
-                return false;
-            }
+            PutObjectRequest objectRequest = PutObjectRequest.builder()
+                .bucket(testConfig.getBucketName())
+                .key(prefixWithBucket(rootContainer + "/" + containerName + "/"))
+                .contentType("application/directory")
+                .contentLength(0L)
+                .build();
 
             try {
-                PutObjectResult result = getObjectStorageService().putObject(objectRequest);
-                if (result.getETag() != null) {
+                PutObjectResponse result = getObjectStorageService().putObject(objectRequest, RequestBody.empty());
+                if (result.eTag() != null) {
                     resultInfo.addContainerResultOk();
                     return true;
                 } else {
                     resultInfo.addContainerResultError(-1, "No ETag returned for container \"" + containerName + "\"");
                     return false;
                 }
-            } catch (AmazonServiceException ase) {
-                resultInfo.addContainerResultError(ase.getStatusCode(), ase.getErrorMessage());
+            } catch (AwsServiceException ase) {
+                resultInfo.addContainerResultError(ase.statusCode(), ase.awsErrorDetails().errorMessage());
                 return false;
             }
         } finally {
-            context.stop();
+            sample.stop(monitorContainerCreation);
         }
     }
 
@@ -125,16 +123,17 @@ public class ObjectStoreTestLoaderS3 extends ObjectStoreTestLoaderBase {
         String checkedName = prefixWithBucket(rootContainerName + "/");
         System.out.println("checkRootContainer " + rootContainerName + " in bucket " + this.testConfig.getBucketName()
             + " using path \"" + checkedName + "\"");
-        ListObjectsRequest request = new ListObjectsRequest()
-                .withBucketName(this.testConfig.getBucketName())
-                .withPrefix(checkedName);
-        ObjectListing objectListing = this.getObjectStorageService().listObjects(request);
-        List<S3ObjectSummary> objectSummaries = objectListing.getObjectSummaries();
+        ListObjectsRequest request = ListObjectsRequest.builder()
+            .bucket(this.testConfig.getBucketName())
+            .prefix(checkedName)
+            .build();
+        ListObjectsResponse objectListing = this.getObjectStorageService().listObjects(request);
+        List<S3Object> objectSummaries = objectListing.contents();
 
         System.out.println("Number of existing top level containers: " + objectSummaries.size());
 
         final String rootContainerNameWithSlash = prefixWithBucket(rootContainerName + "/");
-        S3ObjectSummary anyObjectInContainer = objectSummaries.stream().filter(c -> c.getKey().startsWith(rootContainerNameWithSlash)).findAny().orElse(null);
+        S3Object anyObjectInContainer = objectSummaries.stream().filter(c -> c.key().startsWith(rootContainerNameWithSlash)).findAny().orElse(null);
         return anyObjectInContainer != null;
     }
 
@@ -143,14 +142,14 @@ public class ObjectStoreTestLoaderS3 extends ObjectStoreTestLoaderBase {
     }
 
     private String prefixWithBucket(String bucketName, String path) {
-        if (env.getServiceProperties().isPrefixWithBucketName()) {
+        if (env.getS3ClientConfigurationProperties().isPrefixWithBucketName()) {
             return bucketName + "/" + path;
         } else {
             return path;
         }
     }
 
-    public static void main(String[] args) throws Exception {
+    static void main(String[] args) throws Exception {
         TestConfig testConfig = parseCli(args);
         if (testConfig == null) {
             System.exit(1);
@@ -161,16 +160,16 @@ public class ObjectStoreTestLoaderS3 extends ObjectStoreTestLoaderBase {
         env.readFromFileOrResource(testConfig.getPropertiesPath());
         System.out.println(env.toJsonString());
 
-        if ("ObjectStoreTestLoaderS3".equalsIgnoreCase(testConfig.getTestRunner().getSimpleName())) {
-            testConfig.getTestRunner().getMethod("run", new Class[] { TestConfig.class}).invoke(testConfig);
+        if (SmokeTesterS3.class.equals(testConfig.getTestRunner())) {
+            SmokeTesterS3.run(testConfig);
             return;
         }
 
-        if (testConfig.getBucketName() == null || testConfig.getBucketName().trim().equals("")) {
-            testConfig.setBucketName(env.getServiceProperties().getBucketForLoadTest());
+        if (testConfig.getBucketName() == null || testConfig.getBucketName().trim().isEmpty()) {
+            testConfig.setBucketName(env.getS3ClientConfigurationProperties().getBucketForLoadTest());
         }
-        if (testConfig.getRootContainerName() == null || testConfig.getRootContainerName().trim().equals("")) {
-            testConfig.setRootContainerName(env.getServiceProperties().getFolderForLoadTest());
+        if (testConfig.getRootContainerName() == null || testConfig.getRootContainerName().trim().isEmpty()) {
+            testConfig.setRootContainerName(env.getS3ClientConfigurationProperties().getFolderForLoadTest());
         }
         ObjectStoreTestLoaderS3 testLoader = new ObjectStoreTestLoaderS3();
         testLoader.run(testConfig, env);

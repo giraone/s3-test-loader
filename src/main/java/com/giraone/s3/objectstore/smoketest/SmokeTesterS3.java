@@ -1,36 +1,47 @@
 package com.giraone.s3.objectstore.smoketest;
 
-import com.amazonaws.AmazonClientException;
-import com.amazonaws.AmazonServiceException;
-import com.amazonaws.services.s3.AmazonS3;
-import com.amazonaws.services.s3.model.*;
 import com.giraone.s3.objectstore.authentication.Authenticator;
 import com.giraone.s3.objectstore.config.ObjectStorageEnvironment;
-import com.giraone.s3.objectstore.config.ServiceProperties;
+import com.giraone.s3.objectstore.config.S3ClientConfigurationProperties;
 import com.giraone.s3.objectstore.testdata.TestConfig;
 import org.apache.commons.codec.binary.Base64;
 import org.apache.commons.codec.binary.Hex;
-import org.apache.http.HttpResponse;
-import org.apache.http.client.HttpClient;
-import org.apache.http.client.methods.HttpGet;
-import org.apache.http.impl.client.HttpClientBuilder;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpResponse;
+import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
+import org.apache.hc.core5.http.io.entity.EntityUtils;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Configuration;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest;
+import software.amazon.awssdk.core.exception.SdkServiceException;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.*;
 
 import java.io.*;
-import java.net.URL;
+import java.net.URI;
 import java.nio.charset.Charset;
-import java.security.DigestInputStream;
+import java.time.Duration;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.text.SimpleDateFormat;
 import java.util.*;
 
+import static java.lang.System.out;
+
 /*
- * Minio Experience
+ * MinIO Experience
  * - The region "default" is needed
  * - Folders need / at the end
  * - The object key must include the bucket name as a prefix with bucketName/objectKey - NOT IN NEWER VERSIONS!
- * - Minio uses Base64 encoded content MD5 digest
- * - Minio ListObject does not list directory/folder
+ * - MinIO uses Base64 encoded content MD5 digest
+ * - MinIO ListObject does not list directory/folder
  * - Some feature work only, if .withChunkedEncodingDisabled(true) is used.
  * - Signature V4 should work with path style
  *
@@ -39,15 +50,17 @@ import java.util.*;
  */
 public class SmokeTesterS3 {
 
-    private AmazonS3 s3Client;
-    private ServiceProperties serviceProperties;
-    private String bucketName;
-    private String folderName;
+    private final S3Client s3Client;
+    private final S3Presigner s3Presigner;
+    private final S3ClientConfigurationProperties s3ClientConfigurationProperties;
+    private final String bucketName;
+    private final String folderName;
 
-    private SmokeTesterS3(ServiceProperties serviceProperties, AmazonS3 s3Client) {
-        this.serviceProperties = serviceProperties;
-        this.bucketName = serviceProperties.getBucketForSmokeTest();
-        this.folderName = serviceProperties.getFolderForSmokeTest();
+    private SmokeTesterS3(S3ClientConfigurationProperties s3ClientConfigurationProperties, S3Client s3Client, S3Presigner s3Presigner) {
+        this.s3Presigner = s3Presigner;
+        this.s3ClientConfigurationProperties = s3ClientConfigurationProperties;
+        this.bucketName = s3ClientConfigurationProperties.getBucketForSmokeTest();
+        this.folderName = s3ClientConfigurationProperties.getFolderForSmokeTest();
         this.s3Client = s3Client;
     }
 
@@ -59,11 +72,12 @@ public class SmokeTesterS3 {
         String objectKey2 = testObjectsPrefix + "2-" + now + ".txt";
 
         // Bucket configuration stuff
-
-        showBucketVersioningConfiguration(); // minio: A header you provided implies functionality that is not implemented
+        showBucketVersioningConfiguration(); // MinIO: A header you provided implies functionality that is not implemented
         showBucketTaggingConfiguration();
         showBucketAcls();
-        // changeBucketsAcls(); // minio: Invalid AccessControlList: missing an S3Owner
+
+        // rustfs: ACL XML grants are not supported; use canned ACL headers or omit ACL
+        // changeBucketsAcls();
         showBucketMetaData();
 
         // What is in the bucket?
@@ -103,46 +117,60 @@ public class SmokeTesterS3 {
         ObjectStorageEnvironment env = new ObjectStorageEnvironment();
         env.readFromFileOrResource(testConfig.getPropertiesPath());
 
-        AmazonS3 s3Client = Authenticator.init(env);
-        ServiceProperties serviceProperties = env.getServiceProperties();
+        S3Client s3Client = Authenticator.s3Client(env);
+        S3ClientConfigurationProperties s3ClientConfigurationProperties = env.getS3ClientConfigurationProperties();
 
-        System.out.println("Initialized with S3AccountOwner = \"" + s3Client.getS3AccountOwner() + "\"");
+        out.println("S3Client initialized");
 
-        SmokeTesterS3 tester = new SmokeTesterS3(serviceProperties, s3Client);
+        S3Presigner.Builder presignerBuilder = S3Presigner.builder()
+            .region(Region.of(s3ClientConfigurationProperties.getRegion() == null ? "default" : s3ClientConfigurationProperties.getRegion()))
+            .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(
+                s3ClientConfigurationProperties.getAccessKey(), s3ClientConfigurationProperties.getSecretKey())))
+            .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build());
+        if (s3ClientConfigurationProperties.getEndpoint() != null) {
+            presignerBuilder.endpointOverride(URI.create(s3ClientConfigurationProperties.getEndpoint()));
+        }
+
+        SmokeTesterS3 tester = new SmokeTesterS3(s3ClientConfigurationProperties, s3Client, presignerBuilder.build());
         List<String> bucketNames = tester.listAllBuckets();
 
         if (bucketNames.isEmpty() || !bucketNames.contains(tester.bucketName)) {
-            System.out.println("No bucket \"" + tester.bucketName + "\"");
-            if (serviceProperties.isCreateBucket()) {
-                System.out.println("Creating \"" + tester.bucketName + "\"");
+            out.println("No bucket \"" + tester.bucketName + "\"");
+            if (s3ClientConfigurationProperties.isCreateBucket()) {
+                out.println("Creating \"" + tester.bucketName + "\"");
                 tester.createBucket();
             }
         } else {
-            System.out.println(bucketNames.size() + " buckets exist. Bucket to be used is \"" + tester.bucketName + "\"");
+            out.println(bucketNames.size() + " buckets exist. Bucket to be used is \"" + tester.bucketName + "\"");
         }
 
         tester.testAll();
     }
 
-    public static void main(String[] args) throws Exception {
+    static void main(String[] args) throws Exception {
 
-       TestConfig testConfig = new TestConfig();
-       run(testConfig);
+        TestConfig testConfig = new TestConfig();
+        run(testConfig);
     }
 
     private void createBucket() {
         printTestCase("Create new bucket \"" + bucketName + "\"...");
-        Bucket bucket = s3Client.createBucket(bucketName);
-        System.out.println("Bucket \"" + bucket.getName() + "\" created. Owner=" + bucket.getOwner() + ", CreationDate=" + bucket.getCreationDate());
+        CreateBucketRequest createBucketRequest = CreateBucketRequest.builder().bucket(bucketName).build();
+        CreateBucketResponse createBucketResponse = s3Client.createBucket(createBucketRequest);
+        if (createBucketResponse.sdkHttpResponse().isSuccessful()) {
+            out.println("Bucket \"" + bucketName + "\" created.");
+        } else {
+            System.err.println("Creation of bucket \"" + bucketName + "\" failed! " + createBucketResponse.sdkHttpResponse());
+        }
     }
 
     private List<String> listAllBuckets() {
         List<String> ret = new ArrayList<>();
         try {
             printTestCase("List buckets ...");
-            for (Bucket bucket : s3Client.listBuckets()) {
-                System.out.println(" - " + bucket.getName() + " CreationDate=" + bucket.getCreationDate());
-                ret.add(bucket.getName());
+            for (Bucket bucket : s3Client.listBuckets().buckets()) {
+                out.println(" - " + bucket.name() + " CreationDate=" + bucket.creationDate());
+                ret.add(bucket.name());
             }
         } catch (Exception e) {
             handleException(e);
@@ -154,14 +182,12 @@ public class SmokeTesterS3 {
         try {
             printTestCase("Show bucket tagging");
 
-            BucketTaggingConfiguration tagConfiguration = s3Client.getBucketTaggingConfiguration(bucketName);
-            System.out.println(" - tag size was " + tagConfiguration.getAllTagSets().size());
+            GetBucketTaggingResponse tagging = s3Client.getBucketTagging(
+                GetBucketTaggingRequest.builder().bucket(bucketName).build());
+            out.println(" - tag size was " + tagging.tagSet().size());
 
-            for (TagSet tagSet : tagConfiguration.getAllTagSets()) {
-                Map<String, String> tags = tagSet.getAllTags();
-                for (Map.Entry<String, String> entry : tags.entrySet()) {
-                    System.out.format(" - Tag %-20s : %s%n", entry.getKey(), entry.getValue());
-                }
+            for (Tag tag : tagging.tagSet()) {
+                out.format(" - Tag %-20s : %s%n", tag.key(), tag.value());
             }
         } catch (Exception e) {
             handleException(e);
@@ -170,17 +196,19 @@ public class SmokeTesterS3 {
 
     private void showBucketVersioningConfiguration() {
         try {
+            GetBucketVersioningResponse conf = s3Client.getBucketVersioning(
+                GetBucketVersioningRequest.builder().bucket(bucketName).build());
+            out.println(" - was " + conf.status());
 
-            BucketVersioningConfiguration conf = s3Client.getBucketVersioningConfiguration(bucketName);
-            System.out.println(" - was " + conf.getStatus());
+            if (conf.status() != BucketVersioningStatus.ENABLED) {
+                s3Client.putBucketVersioning(PutBucketVersioningRequest.builder()
+                    .bucket(bucketName)
+                    .versioningConfiguration(VersioningConfiguration.builder()
+                        .status(BucketVersioningStatus.ENABLED).build())
+                    .build());
 
-            if (!BucketVersioningConfiguration.ENABLED.equals(conf.getStatus())) {
-                BucketVersioningConfiguration configuration = new BucketVersioningConfiguration(BucketVersioningConfiguration.ENABLED);
-                SetBucketVersioningConfigurationRequest request = new SetBucketVersioningConfigurationRequest(bucketName, configuration);
-                s3Client.setBucketVersioningConfiguration(request);
-
-                conf = s3Client.getBucketVersioningConfiguration(bucketName);
-                System.out.println(" - is now " + conf.getStatus());
+                conf = s3Client.getBucketVersioning(GetBucketVersioningRequest.builder().bucket(bucketName).build());
+                out.println(" - is now " + conf.status());
             }
         } catch (Exception e) {
             handleException(e);
@@ -191,12 +219,12 @@ public class SmokeTesterS3 {
         try {
             printTestCase("Display bucket's ACLs");
 
-            AccessControlList aclList = s3Client.getBucketAcl(bucketName);
-            System.out.println(" - Owner=" + aclList.getOwner());
-            for (Grant grant : aclList.getGrantsAsList()) {
-                Grantee grantee = grant.getGrantee();
-                System.out.println(" - Grantee " + grantee.getTypeIdentifier() + ":"
-                        + grantee.getIdentifier() + " has permission=" + grant.getPermission());
+            GetBucketAclResponse acl = s3Client.getBucketAcl(GetBucketAclRequest.builder().bucket(bucketName).build());
+            out.println(" - Owner=" + acl.owner());
+            for (Grant grant : acl.grants()) {
+                Grantee grantee = grant.grantee();
+                out.println(" - Grantee " + grantee.type() + ":"
+                    + grantee.id() + " has permission=" + grant.permission());
             }
         } catch (Exception e) {
             handleException(e);
@@ -207,27 +235,34 @@ public class SmokeTesterS3 {
         try {
             printTestCase("Change bucket's ACLs - add one more");
 
-            AccessControlList aclList = s3Client.getBucketAcl(bucketName);
-            System.out.println(" - ACL original size = " + aclList.getGrantsAsList().size());
+            GetBucketAclResponse original = s3Client.getBucketAcl(GetBucketAclRequest.builder().bucket(bucketName).build());
+            out.println(" - ACL original size = " + original.grants().size());
 
-            Grantee newGrantee = new CanonicalGrantee(bucketName);
-            newGrantee.setIdentifier(this.serviceProperties.getUserName() + "2");
+            List<Grant> grants = new ArrayList<>(original.grants());
+            grants.add(Grant.builder()
+                .grantee(Grantee.builder()
+                    .type(Type.CANONICAL_USER)
+                    .id(this.s3ClientConfigurationProperties.getAccessKey() + "2")
+                    .build())
+                .permission(Permission.READ)
+                .build());
+            s3Client.putBucketAcl(PutBucketAclRequest.builder()
+                .bucket(bucketName)
+                .accessControlPolicy(AccessControlPolicy.builder().owner(original.owner()).grants(grants).build())
+                .build());
 
-            Permission permission = Permission.Read;
-            aclList.grantPermission(newGrantee, permission);
-
-            s3Client.setBucketAcl(bucketName, aclList);
-
-            aclList = s3Client.getBucketAcl(bucketName);
-            System.out.println(" - ACL changed size = " + aclList.getGrantsAsList().size());
+            GetBucketAclResponse changed = s3Client.getBucketAcl(GetBucketAclRequest.builder().bucket(bucketName).build());
+            out.println(" - ACL changed size = " + changed.grants().size());
 
             printTestCase("Change bucket's ACLs - remove new one");
 
-            aclList.revokeAllPermissions(newGrantee);
-            s3Client.setBucketAcl(bucketName, aclList);
+            s3Client.putBucketAcl(PutBucketAclRequest.builder()
+                .bucket(bucketName)
+                .accessControlPolicy(AccessControlPolicy.builder().owner(original.owner()).grants(original.grants()).build())
+                .build());
 
-            aclList = s3Client.getBucketAcl(bucketName);
-            System.out.println(" - ACL revert size = " + aclList.getGrantsAsList().size());
+            GetBucketAclResponse reverted = s3Client.getBucketAcl(GetBucketAclRequest.builder().bucket(bucketName).build());
+            out.println(" - ACL revert size = " + reverted.grants().size());
         } catch (Exception e) {
             handleException(e);
         }
@@ -246,18 +281,19 @@ public class SmokeTesterS3 {
         try {
             printTestCase("Listing up to 10 sample object keys of bucket \"" + bucketName + "\"");
 
-            ListObjectsRequest request = new ListObjectsRequest()
-                    .withBucketName(bucketName)
-                    .withPrefix(prefixWithBucket(prefix))
-                    //.withEncodingType("url")
-                    .withMaxKeys(20);
+            ListObjectsRequest request = ListObjectsRequest.builder()
+                .bucket(bucketName)
+                .prefix(prefixWithBucket(prefix))
+                //.encodingType(EncodingType.URL)
+                .maxKeys(20)
+                .build();
 
-            ObjectListing objects = s3Client.listObjects(request);
+            ListObjectsResponse objects = s3Client.listObjects(request);
             int max = 10;
-            for (S3ObjectSummary summary : objects.getObjectSummaries()) {
-                System.out.println(summary.getKey() + "   " + summary.getOwner());
+            for (S3Object summary : objects.contents()) {
+                out.println(summary.key() + "   " + summary.owner());
                 if (max-- < 0) {
-                    System.out.println("There are more then 10 objects. Rest is skipped!");
+                    out.println("There are more then 10 objects. Rest is skipped!");
                     break;
                 }
             }
@@ -274,23 +310,25 @@ public class SmokeTesterS3 {
 
             int pageSize = 1000;
 
-            final ListObjectsV2Request request = new ListObjectsV2Request()
-                    .withBucketName(bucketName)
-                    .withPrefix(prefixWithBucket(prefix))
-                    .withMaxKeys(pageSize);
-            ListObjectsV2Result listing;
+            ListObjectsV2Response listing;
+            String continuationToken = null;
 
             do {
-                listing = s3Client.listObjectsV2(request);
-                // count += listing.getKeyCount(); // Does not work with EMC ECS - always 0
-                count += listing.getObjectSummaries().size();
-                request.setContinuationToken(listing.getNextContinuationToken());
-            } while (listing.isTruncated() && count < limit);
+                listing = s3Client.listObjectsV2(ListObjectsV2Request.builder()
+                    .bucket(bucketName)
+                    .prefix(prefixWithBucket(prefix))
+                    .maxKeys(pageSize)
+                    .continuationToken(continuationToken)
+                    .build());
+                // count += listing.keyCount(); // Does not work with EMC ECS - always 0
+                count += listing.contents().size();
+                continuationToken = listing.nextContinuationToken();
+            } while (Boolean.TRUE.equals(listing.isTruncated()) && count < limit);
 
             if (limit > 0 && count >= limit)
-                System.out.println("Number of objects in bucket \"" + bucketName + "\" with prefix \"" + prefix + "\" > " + limit);
+                out.println("Number of objects in bucket \"" + bucketName + "\" with prefix \"" + prefix + "\" > " + limit);
             else
-                System.out.println("Number of objects in bucket \"" + bucketName + "\" with prefix \"" + prefix + "\" = " + count);
+                out.println("Number of objects in bucket \"" + bucketName + "\" with prefix \"" + prefix + "\" = " + count);
         } catch (Exception e) {
             handleException(e);
         }
@@ -302,32 +340,28 @@ public class SmokeTesterS3 {
         int count = 0;
 
         try {
-            printTestCase("Counting all objects with prefix \"" + prefix + "\" using paging (listNextBatchOfObjects)");
+            printTestCase("Counting all objects with prefix \"" + prefix + "\" using paging (V1 list with marker)");
 
             int pageSize = 1000;
 
-            final ListObjectsRequest request = new ListObjectsRequest()
-                    .withBucketName(bucketName)
-                    .withPrefix(prefixWithBucket(prefix))
-                    .withMaxKeys(pageSize);
-
-            ObjectListing listing = null;
+            ListObjectsResponse listing;
+            String marker = null;
 
             do {
-                if (listing == null) {
-                    listing = s3Client.listObjects(request);
-                } else {
-                    listing = s3Client.listNextBatchOfObjects(listing);
-                }
-
-                listing = s3Client.listObjects(request);
-                count += listing.getObjectSummaries().size();
-            } while (listing.isTruncated() && count < limit);
+                listing = s3Client.listObjects(ListObjectsRequest.builder()
+                    .bucket(bucketName)
+                    .prefix(prefixWithBucket(prefix))
+                    .maxKeys(pageSize)
+                    .marker(marker)
+                    .build());
+                count += listing.contents().size();
+                marker = nextMarker(listing);
+            } while (Boolean.TRUE.equals(listing.isTruncated()) && count < limit);
 
             if (limit > 0 && count >= limit)
-                System.out.println("Number of objects in bucket \"" + bucketName + "\" with prefix \"" + prefix + "\" > " + limit);
+                out.println("Number of objects in bucket \"" + bucketName + "\" with prefix \"" + prefix + "\" > " + limit);
             else
-                System.out.println("Number of objects in bucket \"" + bucketName + "\" with prefix \"" + prefix + "\" = " + count);
+                out.println("Number of objects in bucket \"" + bucketName + "\" with prefix \"" + prefix + "\" = " + count);
         } catch (Exception e) {
             handleException(e);
         }
@@ -335,10 +369,22 @@ public class SmokeTesterS3 {
         return count;
     }
 
+    /**
+     * The V1 list API only returns NextMarker with a delimiter - otherwise the last key is the next marker.
+     */
+    private static String nextMarker(ListObjectsResponse listing) {
+        if (listing.nextMarker() != null) {
+            return listing.nextMarker();
+        }
+        return listing.contents().isEmpty() ? null : listing.contents().get(listing.contents().size() - 1).key();
+    }
+
+    @SuppressWarnings("SameParameterValue")
     private long countAllObjectsOfBucket(int limit) {
         return countPrefixedObjectsOfBucket("", limit);
     }
 
+    @SuppressWarnings("SameParameterValue")
     private long countAllObjectsOfBucketOldVersion(int limit) {
         return countPrefixedObjectsOfBucketOldVersion("", limit);
     }
@@ -351,15 +397,14 @@ public class SmokeTesterS3 {
             userMetadata.put("document-type", "folder");
             userMetadata.put("document-date", new SimpleDateFormat("yyyy-MM-dd").format(new Date()));
 
-            ObjectMetadata objectMetaData = new ObjectMetadata();
-            objectMetaData.setContentType("application/directory");
-            objectMetaData.setContentLength(0);
-            objectMetaData.setUserMetadata(userMetadata);
-
-            try (ByteArrayInputStream in = new ByteArrayInputStream(new byte[0])) {
-                PutObjectResult result = s3Client.putObject(new PutObjectRequest(bucketName, prefixWithBucket(folderKey + "/"), in, objectMetaData));
-                System.out.println("Created folder object \"" + folderKey + "\" ETag = \"" + result.getETag());
-            }
+            PutObjectResponse result = s3Client.putObject(PutObjectRequest.builder()
+                .bucket(bucketName)
+                .key(prefixWithBucket(folderKey + "/"))
+                .contentType("application/directory")
+                .contentLength(0L)
+                .metadata(userMetadata)
+                .build(), RequestBody.empty());
+            out.println("Created folder object \"" + folderKey + "\" ETag = \"" + result.eTag());
         } catch (Exception e) {
             handleException(e);
         }
@@ -370,69 +415,68 @@ public class SmokeTesterS3 {
             printTestCase("Uploading a new object \"" + objectKey + "\" to S3 from a file");
             File file = createSampleFile();
 
-            //PutObjectResult result = s3Client.putObject(bucketName, prefixWithBucket(objectKey), file);
-            //System.out.println("Created object \"" + objectKey + "\" ETag = \"" + result.getETag());
-
             HashMap<String, String> userMetadata = new HashMap<>();
             userMetadata.put("document-type", "rechnung");
             userMetadata.put("document-status", "first");
             userMetadata.put("document-date", new SimpleDateFormat("yyyy-MM-dd").format(new Date()));
 
-            ObjectMetadata objectMetaData = new ObjectMetadata();
-            objectMetaData.setContentType("text/plain");
-            objectMetaData.setContentLength(file.length());
-            objectMetaData.setContentEncoding("UTF-8");
-            String md5 = buildMd5HashBase64String(new FileInputStream(file));
-            objectMetaData.setContentMD5(md5);
-            objectMetaData.setUserMetadata(userMetadata);
-
-            try (FileInputStream in = new FileInputStream(file)) {
-                PutObjectResult result = s3Client.putObject(new PutObjectRequest(bucketName, prefixWithBucket(objectKey), in, objectMetaData));
-                System.out.println("Created object \"" + objectKey + "\" with MD5 = \"" + md5 + "\" ETag = \"" + result.getETag());
+            String md5;
+            try (FileInputStream md5In = new FileInputStream(file)) {
+                md5 = buildMd5HashBase64String(md5In);
             }
+
+            PutObjectResponse result = s3Client.putObject(PutObjectRequest.builder()
+                .bucket(bucketName)
+                .key(prefixWithBucket(objectKey))
+                .contentType("text/plain;charset=UTF-8")
+                .contentLength(file.length())
+                //.contentEncoding("UTF-8")
+                .contentMD5(md5)
+                .metadata(userMetadata)
+                .build(), RequestBody.fromFile(file));
+            out.println("Created object \"" + objectKey + "\" with MD5 = \"" + md5 + "\" ETag = \"" + result.eTag());
         } catch (Exception e) {
             handleException(e);
         }
+    }
+
+    private void printObjectMetaData(HeadObjectResponse meta) {
+        out.format("%-30s: %s%n", "contentType", meta.contentType());
+        out.format("%-30s: %s%n", "contentLength", meta.contentLength());
+        out.format("%-30s: %s%n", "contentEncoding", meta.contentEncoding());
+        out.format("%-30s: %s%n", "contentDisposition", meta.contentDisposition());
+        out.format("%-30s: %s%n", "cacheControl", meta.cacheControl());
+        out.format("%-30s: %s%n", "eTag", meta.eTag());
+        out.format("%-30s: %s%n", "lastModified", meta.lastModified());
+        out.format("%-30s: %s%n", "expiration", meta.expiration());
+        out.format("%-30s: %s%n", "expires", meta.expires());
+        out.format("%-30s: %s%n", "partsCount", meta.partsCount());
+        out.format("%-30s: %s%n", "restore", meta.restore());
+        out.format("%-30s: %s%n", "versionId", meta.versionId());
+
+        for (Map.Entry<String, String> entry : meta.metadata().entrySet()) {
+            out.format("USER %-25s: %s%n", entry.getKey(), entry.getValue());
+        }
+    }
+
+    private HeadObjectResponse headObject(String objectPath) {
+        return s3Client.headObject(HeadObjectRequest.builder().bucket(bucketName).key(objectPath).build());
     }
 
     private void fetchContentAndMetaDataOfObject(String objectKey) {
         printTestCase("Downloading an object directly");
         try {
             String objectPath = prefixWithBucket(objectKey);
-            System.out.println("Content of object \"" + objectPath + "\" is ...");
-            S3Object object = s3Client.getObject(new GetObjectRequest(bucketName, objectPath));
+            out.println("Content of object \"" + objectPath + "\" is ...");
 
-            System.out.println("Content of objects using pre-signed URL is ...");
-            try (InputStream in = object.getObjectContent()) {
-                String contentAsString2 = downloadTextContent(in, "UTF-8");
-                System.out.println(contentAsString2);
-                System.out.println();
+            try (ResponseInputStream<GetObjectResponse> in = s3Client.getObject(
+                GetObjectRequest.builder().bucket(bucketName).key(objectPath).build())) {
+                out.println(downloadTextContent(in, "UTF-8"));
+                out.println();
             }
 
-            System.out.println("Meta data of object is ...");
-            ObjectMetadata objectMetaData = object.getObjectMetadata();
-
-            System.out.format("%-30s: %s%n", "getContentType", object.getObjectMetadata().getContentType());
-            System.out.format("%-30s: %s%n", "getContentLength", object.getObjectMetadata().getContentLength());
-            System.out.format("%-30s: %s%n", "getContentEncoding", object.getObjectMetadata().getContentEncoding());
-            System.out.format("%-30s: %s%n", "getContentDisposition", object.getObjectMetadata().getContentDisposition());
-            System.out.format("%-30s: %s%n", "getContentMD5", object.getObjectMetadata().getContentMD5());
-            System.out.format("%-30s: %s%n", "getCacheControl", object.getObjectMetadata().getCacheControl());
-            System.out.format("%-30s: %s%n", "getETag", object.getObjectMetadata().getETag());
-            System.out.format("%-30s: %s%n", "getLastModified", object.getObjectMetadata().getLastModified());
-            System.out.format("%-30s: %s%n", "getExpirationTime", object.getObjectMetadata().getExpirationTime());
-            System.out.format("%-30s: %s%n", "getHttpExpiresDate", object.getObjectMetadata().getHttpExpiresDate());
-            System.out.format("%-30s: %s%n", "getExpirationTimeRuleId", object.getObjectMetadata().getExpirationTimeRuleId());
-            System.out.format("%-30s: %s%n", "getInstanceLength", object.getObjectMetadata().getInstanceLength());
-            System.out.format("%-30s: %s%n", "getPartCount", object.getObjectMetadata().getPartCount());
-            System.out.format("%-30s: %s%n", "getOngoingRestore", object.getObjectMetadata().getOngoingRestore());
-            System.out.format("%-30s: %s%n", "getRestoreExpirationTime", object.getObjectMetadata().getRestoreExpirationTime());
-            System.out.format("%-30s: %s%n", "getVersionId", object.getObjectMetadata().getVersionId());
-
-            Map<String, String> userMetadata = objectMetaData.getUserMetadata();
-            for (String userDataKey : userMetadata.keySet()) {
-                System.out.format("USER %-25s: %s%n", userDataKey, userMetadata.get(userDataKey));
-            }
+            out.println("Meta data of object is ...");
+            printObjectMetaData(headObject(objectPath));
         } catch (Exception e) {
             handleException(e);
         }
@@ -443,43 +487,20 @@ public class SmokeTesterS3 {
             printTestCase("Downloading an object with presigned URL");
 
             String objectPath = prefixWithBucket(objectKey);
-            System.out.println("Content of object \"" + objectPath + "\" is ...");
-            S3Object object = s3Client.getObject(new GetObjectRequest(bucketName, objectPath));
 
-            Date expiration = new Date(System.currentTimeMillis() + 1000 * 60);
-            URL preSignedUrl = s3Client.generatePresignedUrl(bucketName, objectPath, expiration);
-            String url = preSignedUrl.toExternalForm();
-            System.out.println("Pre-signed URL is \"" + url + "\"");
+            GetObjectRequest getObjectRequest = GetObjectRequest.builder().bucket(bucketName).key(objectPath).build();
+            String url = s3Presigner.presignGetObject(GetObjectPresignRequest.builder()
+                .signatureDuration(Duration.ofMinutes(1))
+                .getObjectRequest(getObjectRequest)
+                .build()).url().toExternalForm();
+            out.println("Pre-signed URL is \"" + url + "\"");
 
-            System.out.println("Content of objects using pre-signed URL is ...");
-            String contentAsString2 = downloadTextContent(url, "UTF-8");
-            System.out.println(contentAsString2);
-            System.out.println();
+            out.println("Content of objects using pre-signed URL is ...");
+            out.println(downloadTextContent(url, "UTF-8"));
+            out.println();
 
-            System.out.println("Meta data of object is ...");
-            ObjectMetadata objectMetaData = object.getObjectMetadata();
-
-            System.out.format("%-30s: %s%n", "getContentType", object.getObjectMetadata().getContentType());
-            System.out.format("%-30s: %s%n", "getContentLength", object.getObjectMetadata().getContentLength());
-            System.out.format("%-30s: %s%n", "getContentEncoding", object.getObjectMetadata().getContentEncoding());
-            System.out.format("%-30s: %s%n", "getContentDisposition", object.getObjectMetadata().getContentDisposition());
-            System.out.format("%-30s: %s%n", "getContentMD5", object.getObjectMetadata().getContentMD5());
-            System.out.format("%-30s: %s%n", "getCacheControl", object.getObjectMetadata().getCacheControl());
-            System.out.format("%-30s: %s%n", "getETag", object.getObjectMetadata().getETag());
-            System.out.format("%-30s: %s%n", "getLastModified", object.getObjectMetadata().getLastModified());
-            System.out.format("%-30s: %s%n", "getExpirationTime", object.getObjectMetadata().getExpirationTime());
-            System.out.format("%-30s: %s%n", "getHttpExpiresDate", object.getObjectMetadata().getHttpExpiresDate());
-            System.out.format("%-30s: %s%n", "getExpirationTimeRuleId", object.getObjectMetadata().getExpirationTimeRuleId());
-            System.out.format("%-30s: %s%n", "getInstanceLength", object.getObjectMetadata().getInstanceLength());
-            System.out.format("%-30s: %s%n", "getPartCount", object.getObjectMetadata().getPartCount());
-            System.out.format("%-30s: %s%n", "getOngoingRestore", object.getObjectMetadata().getOngoingRestore());
-            System.out.format("%-30s: %s%n", "getRestoreExpirationTime", object.getObjectMetadata().getRestoreExpirationTime());
-            System.out.format("%-30s: %s%n", "getVersionId", object.getObjectMetadata().getVersionId());
-
-            Map<String, String> userMetadata = objectMetaData.getUserMetadata();
-            for (String userDataKey : userMetadata.keySet()) {
-                System.out.format("USER %-25s: %s%n", userDataKey, userMetadata.get(userDataKey));
-            }
+            out.println("Meta data of object is ...");
+            printObjectMetaData(headObject(objectPath));
         } catch (Exception e) {
             handleException(e);
         }
@@ -495,41 +516,17 @@ public class SmokeTesterS3 {
 
             printTestCase("Make a copy of an existing object \"" + sourcePath + "\" with a new key \"" + destinationPath + "\"");
 
-            final ObjectMetadata existingObjectMetaData = s3Client.getObjectMetadata(bucketName, sourcePath);
+            // Meta data is copied by default (MetadataDirective.COPY)
+            CopyObjectResponse result = s3Client.copyObject(CopyObjectRequest.builder()
+                .sourceBucket(sourceBucketName)
+                .sourceKey(sourcePath)
+                .destinationBucket(destinationBucketName)
+                .destinationKey(destinationPath)
+                .build()); // minio: The specified key does not exist.
+            out.println("Created copy object \"" + destinationPath + "\" with ETag = " + result.copyObjectResult().eTag());
 
-            ObjectMetadata newMetaData = new ObjectMetadata();
-            newMetaData.setContentLength(existingObjectMetaData.getContentLength());
-            newMetaData.setContentType(existingObjectMetaData.getContentType());
-            if (existingObjectMetaData.getUserMetadata() != null) {
-                Map<String, String> userMetadata = existingObjectMetaData.getUserMetadata();
-                for (Map.Entry<String, String> entry : userMetadata.entrySet()) {
-                    System.out.format("USER %-25s: %s%n", entry.getKey(), userMetadata.get(entry.getValue()));
-                }
-            }
-
-            CopyObjectRequest copyObjectRequest = new CopyObjectRequest(sourceBucketName, sourcePath, destinationBucketName, destinationPath)
-                    .withNewObjectMetadata(newMetaData);
-
-            CopyObjectResult result = s3Client.copyObject(copyObjectRequest); // minio: The specified key does not exist.
-            System.out.println("Created copy object \"" + destinationPath + "\" with ETag = " + result.getETag());
-
-            System.out.println("Showing the copied object's meta data");
-
-            S3Object object = s3Client.getObject(new GetObjectRequest(bucketName, destinationPath));
-            ObjectMetadata objectMetaData = object.getObjectMetadata();
-
-            System.out.format("%-30s: %s%n", "getETag", object.getObjectMetadata().getETag());
-            System.out.format("%-30s: %s%n", "getContentType", object.getObjectMetadata().getContentType());
-            System.out.format("%-30s: %s%n", "getContentLength", object.getObjectMetadata().getContentLength());
-            System.out.format("%-30s: %s%n", "getContentEncoding", object.getObjectMetadata().getContentEncoding());
-            System.out.format("%-30s: %s%n", "getContentMD5", object.getObjectMetadata().getContentMD5());
-            System.out.format("%-30s: %s%n", "getLastModified", object.getObjectMetadata().getLastModified());
-            System.out.format("%-30s: %s%n", "getVersionId", object.getObjectMetadata().getVersionId());
-
-            Map<String, String> userMetadata = objectMetaData.getUserMetadata();
-            for (Map.Entry<String, String> entry : userMetadata.entrySet()) {
-                System.out.format("USER %-25s: %s%n", entry.getKey(), userMetadata.get(entry.getValue()));
-            }
+            out.println("Showing the copied object's meta data");
+            printObjectMetaData(headObject(destinationPath));
         } catch (Exception e) {
             handleException(e);
         }
@@ -541,49 +538,40 @@ public class SmokeTesterS3 {
 
             String objectPath = prefixWithBucket(bucketName, objectKey);
 
-            S3Object existingObject = s3Client.getObject(bucketName, objectPath);
-            ObjectMetadata existingObjectMetaData = existingObject.getObjectMetadata();
+            HeadObjectResponse existingMetaData = headObject(objectPath);
 
-            S3ObjectInputStream in = existingObject.getObjectContent();
-
-            MessageDigest md = MessageDigest.getInstance("MD5");
-            DigestInputStream hashStream = new DigestInputStream(in, md);
-            InputStream newIn = buildInMemoryClone(hashStream);
-            byte[] digest = md.digest();
-            String checkMd5Base64 = Base64.encodeBase64String(digest);
-            System.out.println("MD5 of content is (Base64) = " + checkMd5Base64);
-
-            Map<String, String> userMetadata = new HashMap<>(existingObjectMetaData.getUserMetadata());
-            userMetadata.put("document-status", "second");
-
-            ObjectMetadata newObjectMetaData = existingObject.getObjectMetadata();
-            newObjectMetaData.setUserMetadata(userMetadata);
-            newObjectMetaData.setContentLength(existingObjectMetaData.getContentLength());
-            newObjectMetaData.setContentType(existingObjectMetaData.getContentType());
-            newObjectMetaData.setContentEncoding(existingObjectMetaData.getContentEncoding());
-
-            String md5 = existingObjectMetaData.getContentMD5() == null ? checkMd5Base64 : existingObjectMetaData.getContentMD5();
-            newObjectMetaData.setContentMD5(md5);
-
-            PutObjectRequest request = new PutObjectRequest(bucketName, objectPath, newIn, newObjectMetaData);
-            PutObjectResult result = s3Client.putObject(request); // not available in minio, unless withChunkedEncodingDisabled(true)
-            System.out.println("Created with ETag = " + result.getETag());
-            System.out.println("Showing an updated object's meta data");
-
-            S3Object object = s3Client.getObject(new GetObjectRequest(bucketName, objectPath));
-            ObjectMetadata objectMetaData = object.getObjectMetadata();
-
-            System.out.format("%-30s: %s%n", "getETag", object.getObjectMetadata().getETag());
-            System.out.format("%-30s: %s%n", "getContentMD5", object.getObjectMetadata().getContentMD5());
-            System.out.format("%-30s: %s%n", "getLastModified", object.getObjectMetadata().getLastModified());
-            System.out.format("%-30s: %s%n", "getVersionId", object.getObjectMetadata().getVersionId());
-
-            userMetadata = objectMetaData.getUserMetadata();
-            for (Map.Entry<String, String> entry : userMetadata.entrySet()) {
-                System.out.format("USER %-25s: %s%n", entry.getKey(), userMetadata.get(entry.getValue()));
+            byte[] content;
+            try (ResponseInputStream<GetObjectResponse> in = s3Client.getObject(
+                GetObjectRequest.builder().bucket(bucketName).key(objectPath).build())) {
+                content = in.readAllBytes();
             }
 
-            return object.getObjectMetadata().getVersionId();
+            String checkMd5Base64 = Base64.encodeBase64String(MessageDigest.getInstance("MD5").digest(content));
+            out.println("MD5 of content is (Base64) = " + checkMd5Base64);
+
+            Map<String, String> userMetadata = new HashMap<>(existingMetaData.metadata());
+            userMetadata.put("document-status", "second");
+
+            PutObjectResponse result = s3Client.putObject(PutObjectRequest.builder()
+                .bucket(bucketName)
+                .key(objectPath)
+                .metadata(userMetadata)
+                .contentLength((long) content.length)
+                .contentType(existingMetaData.contentType())
+                .contentEncoding(existingMetaData.contentEncoding())
+                .contentMD5(checkMd5Base64)
+                .build(), RequestBody.fromBytes(content)); // not available in minio, unless checksum calculation is WHEN_REQUIRED
+            out.println("Created with ETag = " + result.eTag());
+            out.println("Showing an updated object's meta data");
+
+            HeadObjectResponse updated = headObject(objectPath);
+            out.format("%-30s: %s%n", "eTag", updated.eTag());
+            out.format("%-30s: %s%n", "lastModified", updated.lastModified());
+            out.format("%-30s: %s%n", "versionId", updated.versionId());
+            for (Map.Entry<String, String> entry : updated.metadata().entrySet()) {
+                out.format("USER %-25s: %s%n", entry.getKey(), entry.getValue());
+            }
+            return updated.versionId();
         } catch (Exception e) {
             handleException(e);
             return null;
@@ -594,30 +582,35 @@ public class SmokeTesterS3 {
         try {
             printTestCase("List all version ids of an existing object (with meta data = " + withMetaData + ")");
 
-            ListVersionsRequest request = new ListVersionsRequest()
-                    .withBucketName(bucketName)
-                    .withPrefix(prefix)
-                    .withMaxResults(20);
-
-            VersionListing versionListing;
+            String keyMarker = null;
+            String versionIdMarker = null;
+            ListObjectVersionsResponse versionListing;
             do {
-                versionListing = s3Client.listVersions(request);
-                // MINIO: not available in minio, unless withChunkedEncodingDisabled(true)
+                versionListing = s3Client.listObjectVersions(ListObjectVersionsRequest.builder()
+                    .bucket(bucketName)
+                    .prefix(prefix)
+                    .maxKeys(20)
+                    .keyMarker(keyMarker)
+                    .versionIdMarker(versionIdMarker)
+                    .build());
+                // MINIO: not available in minio, unless checksum calculation is WHEN_REQUIRED
                 // AWS: There is no such thing as the ?versions sub-resource for a key
-                for (S3VersionSummary objectSummary : versionListing.getVersionSummaries()) {
-                    System.out.print(" - " + objectSummary.getKey() + "  " + "size = " + objectSummary.getSize() + ", versionId = "
-                            + objectSummary.getVersionId());
+                for (ObjectVersion objectSummary : versionListing.versions()) {
+                    out.print(" - " + objectSummary.key() + "  " + "size = " + objectSummary.size() + ", versionId = "
+                        + objectSummary.versionId());
                     if (withMetaData) {
-                        S3Object s3Object =
-                                s3Client.getObject(new GetObjectRequest(bucketName, objectSummary.getKey(), objectSummary.getVersionId()));
-                        String documentStatus = s3Object.getObjectMetadata().getUserMetaDataOf("document-status");
-                        System.out.print(", document-status = " + documentStatus);
+                        HeadObjectResponse meta = s3Client.headObject(HeadObjectRequest.builder()
+                            .bucket(bucketName)
+                            .key(objectSummary.key())
+                            .versionId(objectSummary.versionId())
+                            .build());
+                        out.print(", document-status = " + meta.metadata().get("document-status"));
                     }
-                    System.out.println();
+                    out.println();
                 }
-                request.setKeyMarker(versionListing.getNextKeyMarker());
-                request.setVersionIdMarker(versionListing.getNextVersionIdMarker());
-            } while (versionListing.isTruncated());
+                keyMarker = versionListing.nextKeyMarker();
+                versionIdMarker = versionListing.nextVersionIdMarker();
+            } while (Boolean.TRUE.equals(versionListing.isTruncated()));
         } catch (Exception e) {
             handleException(e);
         }
@@ -625,37 +618,34 @@ public class SmokeTesterS3 {
 
     private int listKeysWithPagingAndNextBatchOf(String prefix, int pageSize, int stopOnMax, boolean printOut) {
 
-
         printTestCase("ListKeysWithPagingAndNextBatchOf \"" + prefix + "\"...");
         int count = 0;
 
         try {
-            ListObjectsRequest request = new ListObjectsRequest()
-                    .withBucketName(bucketName)
-                    .withPrefix(prefix)
-                    .withMaxKeys(pageSize);
-
-            ObjectListing listing = null;
+            ListObjectsResponse listing;
+            String marker = null;
 
             int loop = 0;
 
             do {
-                if (listing == null) {
-                    listing = s3Client.listObjects(request);
-                } else {
-                    listing = s3Client.listNextBatchOfObjects(listing);
-                }
+                listing = s3Client.listObjects(ListObjectsRequest.builder()
+                    .bucket(bucketName)
+                    .prefix(prefix)
+                    .maxKeys(pageSize)
+                    .marker(marker)
+                    .build());
 
-                for (S3ObjectSummary objectSummary : listing.getObjectSummaries()) {
+                for (S3Object objectSummary : listing.contents()) {
                     if (printOut) {
-                        System.out.println(" - " + loop + " " + count + " " + objectSummary.getKey() + "  " + "(size = " + objectSummary.getSize() + ")");
+                        out.println(" - " + loop + " " + count + " " + objectSummary.key() + "  " + "(size = " + objectSummary.size() + ")");
                     }
                     count++;
                 }
+                marker = nextMarker(listing);
 
                 loop++;
             }
-            while (listing.isTruncated() && count < stopOnMax);
+            while (Boolean.TRUE.equals(listing.isTruncated()) && count < stopOnMax);
         } catch (Exception e) {
             handleException(e);
         }
@@ -665,34 +655,36 @@ public class SmokeTesterS3 {
 
     private int listKeysWithPagingAndContinuationToken(String prefix, int pageSize, int stopOnMax, boolean printOut) {
 
-
         printTestCase("ListKeysWithPagingAndContinuationToken \"" + prefix + "\"...");
 
         int count = 0;
 
         try {
-            final ListObjectsV2Request request = new ListObjectsV2Request()
-                    .withBucketName(bucketName)
-                    .withPrefix(prefix)
-                    .withMaxKeys(pageSize);
-            ListObjectsV2Result listing;
+            ListObjectsV2Response listing;
+            String continuationToken = null;
 
             int loop = 0;
             do {
-                listing = s3Client.listObjectsV2(request);
+                listing = s3Client.listObjectsV2(ListObjectsV2Request.builder()
+                    .bucket(bucketName)
+                    .prefix(prefix)
+                    .maxKeys(pageSize)
+                    .continuationToken(continuationToken)
+                    .build());
 
-                for (S3ObjectSummary objectSummary : listing.getObjectSummaries()) {
+                for (S3Object objectSummary : listing.contents()) {
                     if (printOut) {
-                        System.out.println(" - " + listing.getNextContinuationToken() + " " + loop + " " + count + " " + objectSummary.getKey() + "  " + "(size = " + objectSummary.getSize() + ")");
+                        out.println(" - " + listing.nextContinuationToken() + " " + loop + " "
+                            + count + " " + objectSummary.key() + "  " + "(size = " + objectSummary.size() + ")");
                     }
                     count++;
                 }
 
-                request.setContinuationToken(listing.getNextContinuationToken());
+                continuationToken = listing.nextContinuationToken();
 
                 loop++;
             }
-            while (listing.isTruncated() && count < stopOnMax);
+            while (Boolean.TRUE.equals(listing.isTruncated()) && count < stopOnMax);
 
         } catch (Exception e) {
             handleException(e);
@@ -705,17 +697,17 @@ public class SmokeTesterS3 {
         try {
             printTestCase("Delete the tests objects with prefix \"" + prefix + "\" ...");
 
-            ListObjectsRequest request = new ListObjectsRequest()
-                    .withBucketName(bucketName)
-                    .withPrefix(prefix)
-                    .withMaxKeys(20);
-            ObjectListing objects3 = s3Client.listObjects(request);
+            ListObjectsResponse objects = s3Client.listObjects(ListObjectsRequest.builder()
+                .bucket(bucketName)
+                .prefix(prefix)
+                .maxKeys(20)
+                .build());
             List<DeleteObjectRequest> deletes = new ArrayList<>();
-            for (S3ObjectSummary summary : objects3.getObjectSummaries()) {
-                deletes.add(new DeleteObjectRequest(bucketName, summary.getKey()));
+            for (S3Object summary : objects.contents()) {
+                deletes.add(DeleteObjectRequest.builder().bucket(bucketName).key(summary.key()).build());
             }
             for (DeleteObjectRequest deleteObjectRequest : deletes) {
-                System.out.println("DEL " + deleteObjectRequest.getBucketName() + "/" + deleteObjectRequest.getKey());
+                out.println("DEL " + deleteObjectRequest.bucket() + "/" + deleteObjectRequest.key());
                 s3Client.deleteObject(deleteObjectRequest);
             }
         } catch (Exception e) {
@@ -727,14 +719,16 @@ public class SmokeTesterS3 {
 
         try {
             printTestCase("Delete the tests objects with prefix \"" + prefix + "\" ...");
-            DeleteObjectsRequest multiObjectDeleteRequest = new DeleteObjectsRequest(bucketName)
-                    .withKeys(prefix)
-                    .withQuiet(false);
+            DeleteObjectsResponse delObjRes = s3Client.deleteObjects(DeleteObjectsRequest.builder()
+                .bucket(bucketName)
+                .delete(Delete.builder()
+                    .objects(ObjectIdentifier.builder().key(prefix).build())
+                    .quiet(false)
+                    .build())
+                .build());
 
             // Verify that the objects were deleted successfully.
-            DeleteObjectsResult delObjRes = s3Client.deleteObjects(multiObjectDeleteRequest);
-            int successfulDeletes = delObjRes.getDeletedObjects().size();
-            System.out.println(successfulDeletes + " objects successfully deleted.");
+            out.println(delObjRes.deleted().size() + " objects successfully deleted.");
         } catch (Exception e) {
             handleException(e);
         }
@@ -747,7 +741,7 @@ public class SmokeTesterS3 {
     }
 
     private String prefixWithBucket(String bucketName, String path) {
-        if (serviceProperties.isPrefixWithBucketName()) {
+        if (s3ClientConfigurationProperties.isPrefixWithBucketName()) {
             return bucketName + "/" + path;
         } else {
             return path;
@@ -759,35 +753,23 @@ public class SmokeTesterS3 {
     private static File createSampleFile() throws IOException {
         File file = File.createTempFile("smoke-test-", ".txt");
         file.deleteOnExit();
-
         try (Writer writer = new OutputStreamWriter(new FileOutputStream(file))) {
             writer.write("abcdefghijklmnopqrstuvwxyz\n");
             writer.write("01234567890112345678901234\n");
             writer.write("!@#$%^&*()-=[]{};':',.<>/?\n");
-            writer.write("01234567890112345678901234\n");
-            writer.write("abcdefghijklmnopqrstuvwxyz\n");
+            writer.write("ABCDEFGHIJKLMNOPQRSTUVWXYZ\n");
+            writer.write("äöüÄÖÜß€~²³\n");
         }
-
         return file;
     }
 
     private static void printTestCase(String name) {
-        System.out.println();
-        System.out.println("------------- " + name + " ------------------------");
-    }
-
-    private static InputStream buildInMemoryClone(InputStream in) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buf = new byte[4096];
-        int bytesRead;
-        while ((bytesRead = in.read(buf)) > 0) {
-            out.write(buf, 0, bytesRead);
-        }
-        return new ByteArrayInputStream(out.toByteArray());
+        out.println();
+        out.println("------------- " + name + " ------------------------");
     }
 
     private static byte[] buildMd5Hash(InputStream in) throws IOException, NoSuchAlgorithmException {
-        try {
+        try (in) {
             MessageDigest md = MessageDigest.getInstance("MD5");
             byte[] buf = new byte[4096];
             int bytesRead;
@@ -795,66 +777,55 @@ public class SmokeTesterS3 {
                 md.update(buf, 0, bytesRead);
             }
             return md.digest();
-        } finally {
-            in.close();
         }
-    }
-
-    private static String buildMd5HashHexString(InputStream in) throws NoSuchAlgorithmException, IOException {
-        return Hex.encodeHexString(buildMd5Hash(in));
     }
 
     private static String buildMd5HashBase64String(InputStream in) throws NoSuchAlgorithmException, IOException {
         return Base64.encodeBase64String(buildMd5Hash(in));
     }
 
+    @SuppressWarnings("SameParameterValue")
     private String downloadTextContent(String url, String charSetName) throws Exception {
-        HttpClient client = HttpClientBuilder.create().build();
-        HttpGet request = new HttpGet(url);
-        HttpResponse response = client.execute(request);
-        InputStream in = response.getEntity().getContent();
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        pipeBlobStream(in, out, 4096);
-        return new String(out.toByteArray(), Charset.forName(charSetName));
+        try (CloseableHttpClient httpClient = HttpClientBuilder.create().build();
+        ) {
+            final HttpGet httpGet = new HttpGet(url);
+            try (CloseableHttpResponse closeableHttpResponse = httpClient.execute(httpGet)) {
+                return EntityUtils.toString(closeableHttpResponse.getEntity(), charSetName);
+            }
+        }
     }
 
+    @SuppressWarnings("SameParameterValue")
     private String downloadTextContent(InputStream in, String charSetName) throws Exception {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         pipeBlobStream(in, out, 4096);
-        return new String(out.toByteArray(), Charset.forName(charSetName));
+        return out.toString(Charset.forName(charSetName));
     }
 
-    private static long pipeBlobStream(InputStream in, OutputStream out, int bufsize)
-            throws IOException {
-        long size = 0L;
-        byte[] buf = new byte[bufsize];
+    @SuppressWarnings("SameParameterValue")
+    private static void pipeBlobStream(InputStream in, OutputStream out, int bufferSize) throws IOException {
+        byte[] buf = new byte[bufferSize];
         int bytesRead;
         while ((bytesRead = in.read(buf)) > 0) {
             out.write(buf, 0, bytesRead);
-            size += (long) bytesRead;
         }
-        return size;
     }
 
     private static void handleException(Exception e) {
-        if (e instanceof AmazonServiceException) {
-            AmazonServiceException ase = (AmazonServiceException) e;
-            System.out.println("Caught an AmazonServiceException, which means your request made it "
-                    + "to Amazon S3, but was rejected with an error response for some reason.");
-            System.out.println("Error Message:    " + ase.getMessage());
-            System.out.println("HTTP Status Code: " + ase.getStatusCode());
-            System.out.println("AWS Error Code:   " + ase.getErrorCode());
-            System.out.println("Error Type:       " + ase.getErrorType());
-            System.out.println("Request ID:       " + ase.getRequestId());
-
-            ase.printStackTrace();
-        } else if (e instanceof AmazonClientException) {
-            System.out.println("Caught an AmazonClientException, which means the client encountered "
-                    + "a serious internal problem while trying to communicate with S3, "
-                    + "such as not being able to access the network.");
-            System.out.println("Error Message: " + e.getMessage());
-
-            e.printStackTrace();
+        if (e instanceof SdkServiceException sse) {
+            out.println("Caught an SdkServiceException, which means your request made it "
+                + "to Amazon S3, but was rejected with an error response for some reason.");
+            out.println("Error Message:    " + sse.getMessage());
+            out.println("HTTP Status Code: " + sse.statusCode());
+            out.println("Request ID:       " + sse.requestId());
+            sse.printStackTrace();
+        } else if (e instanceof SdkException se) {
+            out.println("Caught an SdkException, which means the client encountered "
+                + "a serious internal problem while trying to communicate with S3, "
+                + "such as not being able to access the network.");
+            out.println("Error Message:    " + se.getMessage());
+            out.println("Retryable:        " + se.retryable());
+            se.printStackTrace();
         } else {
             e.printStackTrace();
         }

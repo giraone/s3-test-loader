@@ -9,25 +9,25 @@ import java.io.File;
  * Value object for credentials and information about the Object Storage,
  */
 public class ObjectStorageEnvironment {
-    private ServiceProperties serviceProperties;
+    private S3ClientConfigurationProperties s3ClientConfigurationProperties;
 
-    public ServiceProperties getServiceProperties() {
-        return serviceProperties;
+    public S3ClientConfigurationProperties getS3ClientConfigurationProperties() {
+        return s3ClientConfigurationProperties;
     }
 
     public void readFromFileOrResource(String path) throws Exception {
 
         if (path.startsWith("res:")) {
-            this.serviceProperties = (ServiceProperties) TextFileReader
-                    .readJsonFileFromResource(path.substring(4), ServiceProperties.class);
+            this.s3ClientConfigurationProperties = (S3ClientConfigurationProperties) TextFileReader
+                .readJsonFileFromResource(path.substring(4), S3ClientConfigurationProperties.class);
         } else {
-            this.serviceProperties = (ServiceProperties) TextFileReader
-                    .readJsonFileFromPath(new File(path), ServiceProperties.class);
+            this.s3ClientConfigurationProperties = (S3ClientConfigurationProperties) TextFileReader
+                .readJsonFileFromPath(new File(path), S3ClientConfigurationProperties.class);
         }
     }
 
     public String toJsonString() throws Exception {
         ObjectMapper mapper = new ObjectMapper();
-        return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(this.serviceProperties);
+        return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(this.s3ClientConfigurationProperties);
     }
 }

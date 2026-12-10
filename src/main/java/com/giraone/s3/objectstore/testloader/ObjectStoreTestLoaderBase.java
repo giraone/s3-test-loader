@@ -1,7 +1,5 @@
 package com.giraone.s3.objectstore.testloader;
 
-import com.codahale.metrics.MetricRegistry;
-import com.codahale.metrics.Timer;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.giraone.s3.objectstore.config.ObjectStorageEnvironment;
 import com.giraone.s3.objectstore.smoketest.SmokeTesterS3;
@@ -10,6 +8,9 @@ import com.giraone.s3.objectstore.testdata.DocumentMetaData;
 import com.giraone.s3.objectstore.testdata.DynamicConfigGenerator;
 import com.giraone.s3.objectstore.testdata.TestConfig;
 import com.giraone.s3.testdocuments.PdfTestDocumentCreator;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.commons.cli.*;
 
 import java.io.File;
@@ -25,11 +26,11 @@ abstract class ObjectStoreTestLoaderBase {
     TestConfig testConfig;
     ResultInfo resultInfo;
 
-    private final MetricRegistry metrics = new MetricRegistry();
+    protected final MeterRegistry metrics = new SimpleMeterRegistry();
 
-    protected final Timer monitorPdfDocumentCreation = metrics.timer(MetricRegistry.name(ObjectStoreTestLoaderBase.class, "PdfDocumentCreation"));
-    protected final Timer monitorContainerCreation = metrics.timer(MetricRegistry.name(ObjectStoreTestLoaderBase.class, "ContainerCreation"));
-    protected final Timer monitorDocumentUpload = metrics.timer(MetricRegistry.name(ObjectStoreTestLoaderBase.class, "DocumentUpload"));
+    protected final Timer monitorPdfDocumentCreation = metrics.timer(ObjectStoreTestLoaderBase.class.getName() + ".PdfDocumentCreation");
+    protected final Timer monitorContainerCreation = metrics.timer(ObjectStoreTestLoaderBase.class.getName() + ".ContainerCreation");
+    protected final Timer monitorDocumentUpload = metrics.timer(ObjectStoreTestLoaderBase.class.getName() + ".DocumentUpload");
 
     ObjectStoreTestLoaderBase() {
         super();
@@ -44,8 +45,8 @@ abstract class ObjectStoreTestLoaderBase {
     private void setTestConfig(TestConfig testConfig) {
         this.testConfig = testConfig;
         this.resultInfo = new ResultInfo(
-                testConfig.getNumberOfContainers(),
-                testConfig.getNumberOfDocumentsPerContainer());
+            testConfig.getNumberOfContainers(),
+            testConfig.getNumberOfDocumentsPerContainer());
         this.pdfCreator = new PdfTestDocumentCreator(testConfig.getDynamicConfigGenerator());
     }
 
@@ -58,7 +59,7 @@ abstract class ObjectStoreTestLoaderBase {
         objectMetaDataMap.put("title", metaData.getTitle());
         objectMetaDataMap.put("uuid", metaData.getUuid());
         objectMetaDataMap.put("date", new Date(metaData.getTime()).toString());
-        metaData.getMetaData().forEach(objectMetaDataMap::put);
+        objectMetaDataMap.putAll(metaData.getMetaData());
         return objectMetaDataMap;
     }
 
@@ -67,9 +68,9 @@ abstract class ObjectStoreTestLoaderBase {
         String containerName = testConfig.getDynamicConfigGenerator().buildContainerName(containerIndex);
         String objectPath = testConfig.getDynamicConfigGenerator().buildPathNames(containerIndex, documentIndex);
 
-        final Timer.Context context = monitorPdfDocumentCreation.time();
+        final Timer.Sample sample = Timer.start(metrics);
         PdfTestDocumentCreator.FilePair filePair = pdfCreator.create(containerIndex, documentIndex);
-        context.stop();
+        sample.stop(monitorPdfDocumentCreation);
 
         File jsonFile = filePair.jsonFile;
         File pdfFile = filePair.pdfFile;
@@ -87,8 +88,7 @@ abstract class ObjectStoreTestLoaderBase {
 
     /**
      * Create a certain number of documents within a given container or within newly created containers
-     *
-     * @param numberOfContainers   A number of containers or 0, when a single default container is used.
+     * @param numberOfContainers A number of containers or 0, when a single default container is used.
      * @param defaultContainerName The root container name, when numberOfContainers is 0.
      * @return the total number of successfully created documents
      */
@@ -180,7 +180,7 @@ abstract class ObjectStoreTestLoaderBase {
         // Create no containers, but only documents in a certain container
         if (!this.checkRootContainer(testConfig.getRootContainerName())) {
             throw new IllegalArgumentException("No root container \"" + testConfig.getRootContainerName()
-                    + "\" in bucket \"" + testConfig.getBucketName() + "\"!");
+                + "\" in bucket \"" + testConfig.getBucketName() + "\"!");
         }
 
         // Create n container and then m documents
@@ -207,59 +207,59 @@ abstract class ObjectStoreTestLoaderBase {
         options.addOption("h", "help", false, "print usage help");
 
         Option runClass = Option.builder()
-                .longOpt("run")
-                .hasArg()
-                .desc("the test to run - [test-loader|smoke-tester] - Default = test-loader")
-                .build();
+            .longOpt("run")
+            .hasArg()
+            .desc("the test to run - [test-loader|smoke-tester] - Default = test-loader")
+            .build();
         options.addOption(runClass);
 
         Option numberOfThreadsOption = Option.builder()
-                .longOpt("threads")
-                .hasArg()
-                .desc("number of parallel threads, default is 1")
-                .build();
+            .longOpt("threads")
+            .hasArg()
+            .desc("number of parallel threads, default is 1")
+            .build();
         options.addOption(numberOfThreadsOption);
 
         Option numberOfContainersOption = Option.builder()
-                .longOpt("containers")
-                .hasArg()
-                .desc("number of containers, default is 0 - then root must be present")
-                .build();
+            .longOpt("containers")
+            .hasArg()
+            .desc("number of containers, default is 0 - then root must be present")
+            .build();
         options.addOption(numberOfContainersOption);
 
         Option bucketOption = Option.builder()
-                .longOpt("bucket")
-                .hasArg()
-                .desc("name of bucket, no default")
-                .build();
+            .longOpt("bucket")
+            .hasArg()
+            .desc("name of bucket, no default")
+            .build();
         options.addOption(bucketOption);
 
         Option rootContainerOption = Option.builder()
-                .longOpt("root")
-                .hasArg()
-                .desc("name of existing root container to be used, if empty the new containers are top-level")
-                .build();
+            .longOpt("root")
+            .hasArg()
+            .desc("name of existing root container to be used, if empty the new containers are top-level")
+            .build();
         options.addOption(rootContainerOption);
 
         Option numberOfDocumentsOption = Option.builder()
-                .longOpt("docs")
-                .hasArg()
-                .desc("number of documents per container, default is 10")
-                .build();
+            .longOpt("docs")
+            .hasArg()
+            .desc("number of documents per container, default is 10")
+            .build();
         options.addOption(numberOfDocumentsOption);
 
         Option configClassOption = Option.builder()
-                .longOpt("config")
-                .hasArg()
-                .desc("dynamic configurator class, default is com.giraone.s3.objectstore.testdata.DefaultDynamicConfigGenerator")
-                .build();
+            .longOpt("config")
+            .hasArg()
+            .desc("dynamic configurator class, default is com.giraone.s3.objectstore.testdata.DefaultDynamicConfigGenerator")
+            .build();
         options.addOption(configClassOption);
 
         Option propertiesOption = Option.builder()
-                .longOpt("properties")
-                .hasArg()
-                .desc("JSON properties for URL, bucket name, credentials, ...")
-                .build();
+            .longOpt("properties")
+            .hasArg()
+            .desc("JSON properties for URL, bucket name, credentials, ...")
+            .build();
         options.addOption(propertiesOption);
 
         TestConfig testConfig = new TestConfig();
@@ -275,9 +275,9 @@ abstract class ObjectStoreTestLoaderBase {
             String runnerClassName = line.getOptionValue("run", "test-loader");
             Class runnerClass;
             if ("smoke-tester".equalsIgnoreCase(runnerClassName)) {
-                runnerClass = ObjectStoreTestLoaderS3.class;
-            } else {
                 runnerClass = SmokeTesterS3.class;
+            } else {
+                runnerClass = ObjectStoreTestLoaderS3.class;
             }
             testConfig.setTestRunner(runnerClass);
 
@@ -312,8 +312,8 @@ abstract class ObjectStoreTestLoaderBase {
 
     private static void printMonitorData(Timer timer, String name) {
         System.out.println("* " + name);
-        System.out.println("* Count   = " + timer.getCount());
-        System.out.println("* Average = " + timer.getMeanRate() + " msecs");
+        System.out.println("* Count   = " + timer.count());
+        System.out.println("* Average = " + timer.mean(TimeUnit.MILLISECONDS) + " msecs");
     }
 
     static void printState(String name) {

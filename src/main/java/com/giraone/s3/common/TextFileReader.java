@@ -1,8 +1,6 @@
 package com.giraone.s3.common;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.apache.commons.logging.Log;
-import org.apache.commons.logging.LogFactory;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -14,18 +12,16 @@ import java.util.Scanner;
 /**
  * Utilities for reading JSON or text files from the class path.
  */
-public class TextFileReader {
+public final class TextFileReader {
 
-    private static final Log log = LogFactory.getLog(TextFileReader.class);
+    private static final System.Logger log = System.getLogger(TextFileReader.class.getName());
 
     // Hide instance
     private TextFileReader() {
-
     }
 
     /**
      * Read a text file from the resources folder (class path).
-     *
      * @param resourcePath relative path, e.g. "config.txt"
      * @return The content of the resource file as a string.
      */
@@ -43,16 +39,15 @@ public class TextFileReader {
                 result.append(line).append("\n");
             }
         } catch (IOException ioe) {
-            log.error("Cannot read resource file " + resourcePath, ioe);
+            log.log(System.Logger.Level.ERROR, "Cannot read resource file " + resourcePath, ioe);
         }
         return result.toString();
     }
 
     /**
      * Read a JSON file from the resources folder (class path).
-     *
      * @param resourcePath relative path, e.g. "config.json"
-     * @param valueType    the to which the content is deserialized.
+     * @param valueType the type which the content is deserialized.
      * @return The parsed object
      */
     public static Object readJsonFileFromResource(String resourcePath, Class<?> valueType) throws IOException {
@@ -70,9 +65,8 @@ public class TextFileReader {
 
     /**
      * Read a JSON file from a file path
-     *
-     * @param file      the file to read
-     * @param valueType the to which the content is deserialized.
+     * @param file the file to read
+     * @param valueType the type which the content is deserialized.
      * @return The parsed object
      */
     public static Object readJsonFileFromPath(File file, Class<?> valueType) {
@@ -81,7 +75,7 @@ public class TextFileReader {
         try (FileInputStream in = new FileInputStream(file)) {
             return mapper.readValue(in, valueType);
         } catch (IOException ioe) {
-            log.error("Cannot read JSON file " + file, ioe);
+            log.log(System.Logger.Level.ERROR, "Cannot read JSON file " + file, ioe);
             throw new IllegalStateException(ioe);
         }
     }

@@ -15,14 +15,14 @@ public class DefaultDynamicConfigGenerator implements DynamicConfigGenerator {
     private long startDate = System.currentTimeMillis() - MilliSecondsOfAYear * 2;
 
     private static final String[] TYPE_NAMES = new String[]{
-            "Rechnungsbeleg", "Spendenquittung", "Sonstiger Beleg"
+        "Rechnungsbeleg", "Spendenquittung", "Sonstiger Beleg"
     };
 
     private static final String[] PATH_NAMES = new String[]{
-            "Steuer 2014/Handwerkerrechnungen", "Steuer 2014/Arbeitsmittel",
-            "Steuer 2014/Spendenquittungen", "Steuer 2014/Sonderausgaben", "Steuer 2014/Sonstige Einkünfte",
-            "Steuer 2015/Handwerkerrechnungen", "Steuer 2015/Arbeitsmittel",
-            "Steuer 2015/Spendenquittungen", "Steuer 2015/Sonderausgaben", "Steuer 2015/Sonstige Einkünfte"
+        "Steuer 2014/Handwerkerrechnungen", "Steuer 2014/Arbeitsmittel",
+        "Steuer 2014/Spendenquittungen", "Steuer 2014/Sonderausgaben", "Steuer 2014/Sonstige Einkünfte",
+        "Steuer 2015/Handwerkerrechnungen", "Steuer 2015/Arbeitsmittel",
+        "Steuer 2015/Spendenquittungen", "Steuer 2015/Sonderausgaben", "Steuer 2015/Sonstige Einkünfte"
     };
 
     public String buildContainerName(int containerIndex) {

@@ -2,9 +2,9 @@ package com.giraone.s3.testdocuments;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.giraone.s3.objectstore.testdata.DynamicConfigGenerator;
-import com.itextpdf.text.Document;
-import com.itextpdf.text.Paragraph;
-import com.itextpdf.text.pdf.PdfWriter;
+import org.openpdf.text.Document;
+import org.openpdf.text.Paragraph;
+import org.openpdf.text.pdf.PdfWriter;
 
 import java.io.*;
 
@@ -50,7 +50,7 @@ public class PdfTestDocumentCreator {
         return null;
     }
 
-    private int run(int containerIndex, int documentStartIndex, int numberOfFiles) throws IOException {
+    private int run(int containerIndex, int documentStartIndex, int numberOfFiles) {
         int count = 0;
         for (int documentIndex = documentStartIndex; documentIndex < documentStartIndex + numberOfFiles; documentIndex++) {
             TestDocumentContent content = this.dynamicConfigGenerator.buildTestDocumentContent(containerIndex, documentIndex);
@@ -68,7 +68,7 @@ public class PdfTestDocumentCreator {
         super();
     }
 
-    public static void main(String[] args) throws Exception {
+    static void main(String[] args) throws Exception {
         PdfTestDocumentCreator creator = new PdfTestDocumentCreator();
         int count = creator.run(0, 100, 0);
         System.out.println(count);
@@ -93,6 +93,7 @@ public class PdfTestDocumentCreator {
             try {
                 outputStream.close();
             } catch (IOException e) {
+                // Ignore
             }
         }
         return true;
@@ -125,10 +126,10 @@ public class PdfTestDocumentCreator {
         mapper.writeValue(outputStream, content);
     }
 
-    private void constructPdf(TestDocumentContent content, OutputStream outputStream) throws Exception {
-        Document document = new Document();
-        PdfWriter.getInstance(document, outputStream);
-        try {
+    private void constructPdf(TestDocumentContent content, OutputStream outputStream) {
+
+        try (Document document = new Document()) {
+            PdfWriter.getInstance(document, outputStream);
             document.open();
 
             document.addTitle(content.getTitle() + " " + content.getUuid());
@@ -142,14 +143,11 @@ public class PdfTestDocumentCreator {
                 document.add(new Paragraph(key + " = " + content.getMetaData().get(key)));
             }
             document.add(new Paragraph("-----------------------------------------------------------------------"));
-
             document.add(new Paragraph(content.getText()));
-        } finally {
-            document.close();
         }
     }
 
-    public class FilePair {
+    public static class FilePair {
         public File jsonFile;
         public File pdfFile;
 

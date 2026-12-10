@@ -1,0 +1,9 @@
+{
+  "endpoint": "http://localhost:9000",
+  "accessKey": "minioadmin",
+  "secretKey": "minioadmin",
+  "prefixWithBucketName": false,
+  "bucketForSmokeTest": "test-001",
+  "bucketForLoadTest": "test-001",
+  "folderForLoadTest": "load-0001"
+}

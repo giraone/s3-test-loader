@@ -10,20 +10,23 @@ The most important classes are
 - [ObjectStoreTestLoaderS3.java](https://github.com/giraone/s3-test-loader/blob/master/src/main/java/com/giraone/s3/objectstore/testloader/ObjectStoreTestLoaderS3.java) -
   a CLI program for loading test data with some basics *Metrics* based measurements
 - [SmokeTester.java](https://github.com/giraone/s3-test-loader/blob/master/src/main/com/giraone/s3/smoketest/SmokeTesterS3.java) -
-  shows how to use the the S3 interface and offers some quick functional tests
+  shows how to use the S3 interface and offers some quick functional tests
   
 ## Build and run
 
 ```
 mvn package
 
-java -jar target/testdata-loader-1.0.jar --help
+# Run S3 service (*rustfs*) using *docker compose* locally on port 9000:
+`cd docker; docker compose -f docker-compose-services-rustfs.yml up -d; cd -`
+
+java -jar target/s3-test-loader.jar --help
 
 # Generates 10 folders with 100 PDF documents in each folder
-java -jar target/testdata-loader-1.0.jar --containers 10 --docs 100
+java -jar target/s3-test-loader.jar --containers 10 --docs 100
 
 # Same with external properties file (URL, bucket name, credentials)
-java -jar target/testdata-loader-1.0.jar --containers 10 --docs 100 --properties src/main/resources/s3/cred.json
+java -jar target/s3-test-loader.jar --containers 10 --docs 100 --properties src/main/resources/s3/cred.json
 ```
 
 ## Preparation
@@ -62,17 +65,17 @@ Number of created documents: 1000
 ------- FINISHED ---------
 ```
 
-### Local Minio
+### Local rustfs on Mac Mini 6
 
 ```
 ------- fillContainers END ---------
-* Total duration = 69093 msecs.
+* Total duration = 4170 msecs.
 * PdfDocumentCreation
 * Count   = 1000
-* Average = 14.2994127249683 msecs
+* Average = 1.4777714679999998 msecs
 * DocumentUpload
 * Count   = 1000
-* Average = 14.299421668427374 msecs
+* Average = 2.565434747 msecs
 Number of created documents: 1000
 ------- FINISHED ---------
 ```

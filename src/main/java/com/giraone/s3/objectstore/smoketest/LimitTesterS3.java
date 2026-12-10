@@ -1,32 +1,36 @@
 package com.giraone.s3.objectstore.smoketest;
 
-import com.amazonaws.AmazonClientException;
-import com.amazonaws.AmazonServiceException;
-import com.amazonaws.services.s3.AmazonS3;
-import com.amazonaws.services.s3.model.*;
-import com.codahale.metrics.MetricRegistry;
-import com.codahale.metrics.Timer;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.giraone.s3.objectstore.authentication.Authenticator;
 import com.giraone.s3.objectstore.config.ObjectStorageEnvironment;
 import com.giraone.s3.objectstore.service.EnhancedObjectStorageService;
+import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.core.exception.SdkServiceException;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.Bucket;
+import software.amazon.awssdk.services.s3.model.ListObjectsRequest;
+import software.amazon.awssdk.services.s3.model.ListObjectsResponse;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+import software.amazon.awssdk.services.s3.model.S3Object;
 
 import java.io.*;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static java.lang.System.out;
+
 /**
- * Some basic tests for limits in S3 implementations, e.g. meta data size.
+ * Some basic tests for limits in S3 implementations, e.g. metadata size.
  */
 public class LimitTesterS3 {
 
     private static String resourcePath = "s3/cred.json";
 
     private final boolean TRACE = false;
-    private final MetricRegistry metrics = new MetricRegistry();
-    private final Timer monitorDocumentCreation = metrics.timer(MetricRegistry.name(LimitTesterS3.class, "DocumentCreation"));
 
     private ObjectStorageEnvironment env;
     private String bucketName;
@@ -48,15 +52,15 @@ public class LimitTesterS3 {
         this.containerName = containerName;
     }
 
-    private PutObjectResult createContainer(EnhancedObjectStorageService es, String bucketName, String containerName) {
-        PutObjectResult result = es.createContainer(bucketName, containerName);
+    private PutObjectResponse createContainer(EnhancedObjectStorageService es, String bucketName, String containerName) {
+        PutObjectResponse result = es.createContainer(bucketName, containerName);
         if (result == null) {
             throw new IllegalStateException("Cannot create container \"" + containerName + "\" in bucket \"" + bucketName + "\"!");
         }
         return result;
     }
 
-    private PutObjectResult createDocumentAndVerifyMetaData(EnhancedObjectStorageService es, String bucketName, String containerName, String documentName, Map<String, String> userMetadataIn) {
+    private PutObjectResponse createDocumentAndVerifyMetaData(EnhancedObjectStorageService es, String bucketName, String containerName, String documentName, Map<String, String> userMetadataIn) {
         String objectPath = containerName + "/" + documentName;
 
         ObjectMapper objectMapper = new ObjectMapper();
@@ -72,19 +76,18 @@ public class LimitTesterS3 {
             System.out.println("Size = " + jsonIn.length());
         }
 
-        PutObjectResult result = createDocument(es, bucketName, objectPath, userMetadataIn);
+        PutObjectResponse result = createDocument(es, bucketName, objectPath, userMetadataIn);
 
         Map<String, String> userMetadataOut;
         try {
             userMetadataOut = es.readMetaData(bucketName, objectPath);
-        } catch (AmazonS3Exception s3e) {
-            System.err.println("AmazonS3Exception AmazonS3Exception AmazonS3Exception");
+        } catch (SdkException s3e) {
             s3e.printStackTrace();
-            System.err.println(s3e.getRawResponseContent());
-            throw new IllegalStateException("Cannot fetch meta data of document \"" + objectPath + "\" in bucket \"" + bucketName + "\"!");
+            System.err.println(s3e.rawMessage());
+            throw new IllegalStateException("Cannot fetch metadata of document \"" + objectPath + "\" in bucket \"" + bucketName + "\"!");
         } catch (Exception e) {
             e.printStackTrace();
-            throw new IllegalStateException("Cannot fetch meta data of document \"" + objectPath + "\" in bucket \"" + bucketName + "\"!");
+            throw new IllegalStateException("Cannot fetch metadata of document \"" + objectPath + "\" in bucket \"" + bucketName + "\"!");
         }
 
         String jsonOut;
@@ -105,7 +108,7 @@ public class LimitTesterS3 {
         return result;
     }
 
-    private PutObjectResult createDocument(EnhancedObjectStorageService es, String bucketName, String objectPath, Map<String, String> userMetadataIn) {
+    private PutObjectResponse createDocument(EnhancedObjectStorageService es, String bucketName, String objectPath, Map<String, String> userMetadataIn) {
         File file;
         try {
             file = createSampleFile();
@@ -114,13 +117,12 @@ public class LimitTesterS3 {
             throw new IllegalStateException("Cannot create test file!");
         }
 
-        PutObjectResult result;
+        PutObjectResponse result;
         try {
             result = es.createDocumentFromFile(bucketName, objectPath, userMetadataIn, file);
-        } catch (AmazonS3Exception s3e) {
-            System.err.println("AmazonS3Exception AmazonS3Exception AmazonS3Exception");
+        } catch (SdkException s3e) {
             s3e.printStackTrace();
-            throw new IllegalStateException("Cannot fetch meta data of document \"" + objectPath + "\" in bucket \"" + bucketName + "\"!");
+            throw new IllegalStateException("Cannot fetch metadata of document \"" + objectPath + "\" in bucket \"" + bucketName + "\"!");
         } catch (Exception e) {
             e.printStackTrace();
             throw new IllegalStateException("Cannot create document \"" + objectPath + "\" in bucket \"" + bucketName + "\"! ");
@@ -129,11 +131,11 @@ public class LimitTesterS3 {
     }
 
     private void initTestContainer(EnhancedObjectStorageService es) {
-        AmazonS3 objectStorageService = es.getObjectStorageService();
+        S3Client objectStorageService = es.getObjectStorageService();
 
         Bucket theBucket = null;
-        for (Bucket bucket : objectStorageService.listBuckets()) {
-            if (bucket.getName().equals(this.bucketName)) {
+        for (Bucket bucket : objectStorageService.listBuckets().buckets()) {
+            if (bucket.name().equals(this.bucketName)) {
                 theBucket = bucket;
                 System.out.println("Found bucket \"" + this.bucketName + "\".");
                 break;
@@ -143,13 +145,14 @@ public class LimitTesterS3 {
             throw new IllegalArgumentException("No bucket \"" + this.bucketName + "\"!");
         }
 
-        ListObjectsRequest listObjectsRequest = new ListObjectsRequest()
-                .withBucketName(this.bucketName)
-                .withDelimiter("/")
-                .withMaxKeys(1) // Only 1 to prove existence
-                .withPrefix(this.containerName + "/");
-        ObjectListing objects = objectStorageService.listObjects(listObjectsRequest);
-        boolean found = objects.getObjectSummaries().size() > 0;
+        ListObjectsRequest listObjectsRequest = ListObjectsRequest.builder()
+            .bucket(this.bucketName)
+            .delimiter("/")
+            .maxKeys(1) // Only 1 to prove existence
+            .prefix(this.containerName + "/")
+            .build();
+        ListObjectsResponse objects = objectStorageService.listObjects(listObjectsRequest);
+        boolean found = !objects.contents().isEmpty();
 
         if (!found) {
             this.createContainer(es, bucketName, containerName);
@@ -160,7 +163,7 @@ public class LimitTesterS3 {
     }
 
     /**
-     * Test how big meta data on objects can be.
+     * Test how big metadata on objects can be.
      */
     private void testMetaDataLimit(EnhancedObjectStorageService es) {
         initTestContainer(es);
@@ -176,9 +179,9 @@ public class LimitTesterS3 {
                 userMetadataIn.put(key, value);
             }
             String documentName = "test.txt";
-            PutObjectResult ret = this.createDocumentAndVerifyMetaData(es, bucketName, containerName, documentName, userMetadataIn);
+            PutObjectResponse ret = this.createDocumentAndVerifyMetaData(es, bucketName, containerName, documentName, userMetadataIn);
             if (ret != null) {
-                System.out.println("Document \"" + documentName + "\" created. ETag = " + ret.getETag());
+                System.out.println("Document \"" + documentName + "\" created. ETag = " + ret.eTag());
             }
         } catch (Exception e) {
             System.out.println(e.getMessage());
@@ -200,7 +203,7 @@ Average = 34.009637049888084 msecs
 	 */
 
     /**
-     * Prepare test bed for meta data search - create lots of documents with meta data that is indexed
+     * Prepare test bed for metadata search - create lots of documents with metadata that is indexed
      */
     private void prepareMetaDataSearch(EnhancedObjectStorageService es) {
         initTestContainer(es);
@@ -227,20 +230,16 @@ Average = 34.009637049888084 msecs
             if (i % 100 == 0) {
                 System.out.println(objectPath);
             }
-
-            final Timer.Context context = monitorDocumentCreation.time();
             this.createDocument(es, bucketName, objectPath, userMetadataIn);
-            context.stop();
         }
 
         long end = System.currentTimeMillis();
 
         System.out.println("Duration = " + (end - start) + " msecs. #Docs = " + (endNr - startNr) + ". Avg = " + (end - start) / (endNr - startNr));
-        printMonitorData(monitorDocumentCreation, "DocumentCreation");
     }
 
     private void testPagingWithMarkerV2(EnhancedObjectStorageService es) {
-        AmazonS3 objectStorageService = es.getObjectStorageService();
+        S3Client objectStorageService = es.getObjectStorageService();
 
         initTestContainer(es);
 
@@ -248,34 +247,37 @@ Average = 34.009637049888084 msecs
         String prefix = this.containerName + "/";
         String marker = "";
 
-        ListObjectsV2Result result;
+        ListObjectsV2Response result;
 
-
-        ListObjectsV2Request request = new ListObjectsV2Request()
-                .withBucketName(this.bucketName)
-                .withMaxKeys(pageSize)
-                .withStartAfter(marker)
-                .withPrefix(prefix);
+        String continuationToken = null;
         do {
-            System.out.println("Query with continuationToken \"" + request.getContinuationToken() + "\"");
+            ListObjectsV2Request request = ListObjectsV2Request.builder()
+                .bucket(this.bucketName)
+                .maxKeys(pageSize)
+                .startAfter(marker)
+                .prefix(prefix)
+                .continuationToken(continuationToken)
+                .build();
+            System.out.println("Query with continuationToken \"" + continuationToken + "\"");
             result = objectStorageService.listObjectsV2(request);
-            List<S3ObjectSummary> summaries = result.getObjectSummaries();
-            System.out.println(" Next Continuation Token : " + result.getNextContinuationToken());
+            List<S3Object> summaries = result.contents();
+            System.out.println(" Next Continuation Token : " + result.nextContinuationToken());
             System.out.println(" Nr. of objects with marker \"" + marker + "\" = " + summaries.size());
 
-            System.out.println(" first key is \"" + summaries.get(0).getKey() + "\"");
+            if (!summaries.isEmpty()) {
+                System.out.println(" first key is \"" + summaries.get(0).key() + "\"");
+            }
 
-            request.setContinuationToken(result.getNextContinuationToken());
-
+            continuationToken = result.nextContinuationToken();
         }
-        while (result.isTruncated());
+        while (Boolean.TRUE.equals(result.isTruncated()));
     }
 
     /**
      * Test paging with marker and max-keys.
      */
     private void testPagingWithMarker(EnhancedObjectStorageService es) {
-        AmazonS3 objectStorageService = es.getObjectStorageService();
+        S3Client objectStorageService = es.getObjectStorageService();
 
         initTestContainer(es);
 
@@ -288,44 +290,45 @@ Average = 34.009637049888084 msecs
         try {
             System.out.println("Listing objects");
 
-            ListObjectsRequest req = new ListObjectsRequest()
-                    .withBucketName(bucketName)
-                    .withMarker(marker)
-                    .withMaxKeys(pageSize)
-                    .withPrefix(prefix);
-
-            ObjectListing listing = null;
-
+            String nextMarker = marker;
             int loop = 0;
+            ListObjectsResponse listing;
 
             do {
-                if (listing == null) {
-                    listing = objectStorageService.listObjects(req);
-                } else {
-                    listing = objectStorageService.listNextBatchOfObjects(listing);
-                }
+                ListObjectsRequest req = ListObjectsRequest.builder()
+                    .bucket(bucketName)
+                    .marker(nextMarker)
+                    .maxKeys(pageSize)
+                    .prefix(prefix)
+                    .build();
+                listing = objectStorageService.listObjects(req);
 
-                for (S3ObjectSummary objectSummary : listing.getObjectSummaries()) {
-                    System.out.println(" - " + (loop) + " " + objectSummary.getKey() + "  " + "(size = " + objectSummary.getSize() + ")");
+                for (S3Object objectSummary : listing.contents()) {
+                    System.out.println(" - " + (loop) + " " + objectSummary.key() + "  " + "(size = " + objectSummary.size() + ")");
+                }
+                // NextMarker is only returned with a delimiter, so fall back to the last key
+                if (listing.nextMarker() != null) {
+                    nextMarker = listing.nextMarker();
+                } else if (!listing.contents().isEmpty()) {
+                    nextMarker = listing.contents().get(listing.contents().size() - 1).key();
                 }
 
                 loop++;
             }
-            while (listing.isTruncated());
-        } catch (AmazonServiceException ase) {
-            ase.printStackTrace();
-            System.out.println("Caught an AmazonServiceException, " + "which means your request made it "
-                    + "to Amazon S3, but was rejected with an error response " + "for some reason.");
-            System.out.println("Error Message:    " + ase.getMessage());
-            System.out.println("HTTP Status Code: " + ase.getStatusCode());
-            System.out.println("AWS Error Code:   " + ase.getErrorCode());
-            System.out.println("Error Type:       " + ase.getErrorType());
-            System.out.println("Request ID:       " + ase.getRequestId());
-        } catch (AmazonClientException ace) {
-            System.out.println("Caught an AmazonClientException, " + "which means the client encountered "
-                    + "an internal error while trying to communicate" + " with S3, "
-                    + "such as not being able to access the network.");
-            System.out.println("Error Message: " + ace.getMessage());
+            while (Boolean.TRUE.equals(listing.isTruncated()));
+        } catch (SdkServiceException sse) {
+            out.println("Caught an SdkServiceException, which means your request made it "
+                + "to Amazon S3, but was rejected with an error response for some reason.");
+            out.println("Error Message:    " + sse.getMessage());
+            out.println("HTTP Status Code: " + sse.statusCode());
+            out.println("Request ID:       " + sse.requestId());
+            sse.printStackTrace();
+        } catch (SdkException se) {
+            out.println("Caught an SdkException, which means the client encountered "
+                + "a serious internal problem while trying to communicate with S3, "
+                + "such as not being able to access the network.");
+            out.println("Error Message:    " + se.getMessage());
+            out.println("Retryable:        " + se.retryable());
         }
     }
 
@@ -350,7 +353,6 @@ Average = 34.009637049888084 msecs
     private static File createSampleFile() throws IOException {
         File file = File.createTempFile("aws-java-sdk-", ".txt");
         file.deleteOnExit();
-
         Writer writer = new OutputStreamWriter(new FileOutputStream(file));
         writer.write("abcdefghijklmnopqrstuvwxyz\n");
         writer.write("01234567890112345678901234\n");
@@ -358,27 +360,20 @@ Average = 34.009637049888084 msecs
         writer.write("01234567890112345678901234\n");
         writer.write("abcdefghijklmnopqrstuvwxyz\n");
         writer.close();
-
         return file;
     }
 
-    private static void printMonitorData(Timer timer, String name) {
-        System.out.println(name);
-        System.out.println("Count   = " + timer.getCount());
-        System.out.println("Average = " + timer.getMeanRate() + " msecs");
-    }
-
-    public static void main(String[] args) throws Exception {
+    static void main(String[] args) throws Exception {
 
         ObjectStorageEnvironment env = new ObjectStorageEnvironment();
         env.readFromFileOrResource(resourcePath);
 
         LimitTesterS3 limitTester = new LimitTesterS3();
         limitTester.setEnv(env);
-        limitTester.setBucketName(env.getServiceProperties().getBucketForSmokeTest());
-        limitTester.setContainerName(env.getServiceProperties().getFolderForSmokeTest());
+        limitTester.setBucketName(env.getS3ClientConfigurationProperties().getBucketForSmokeTest());
+        limitTester.setContainerName(env.getS3ClientConfigurationProperties().getFolderForSmokeTest());
 
-        AmazonS3 objectStorageService = Authenticator.init(env);
+        S3Client objectStorageService = Authenticator.s3Client(env);
         EnhancedObjectStorageService es = new EnhancedObjectStorageService(objectStorageService);
 
         limitTester.testMetaDataLimit(es);

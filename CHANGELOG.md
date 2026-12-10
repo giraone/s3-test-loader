@@ -1,0 +1,5 @@
+# CHANGELOG
+
+## 10.12.2026
+
+- Upgrade from AWS S3 SDK 1.12.261 to AWS S3 SDK 2.60.3
