@@ -16,7 +16,11 @@ import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
-import java.io.*;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,20 +32,13 @@ import static java.lang.System.out;
  */
 public class LimitTesterS3 {
 
-    private static String resourcePath = "s3/cred.json";
-
     private final boolean TRACE = false;
 
-    private ObjectStorageEnvironment env;
     private String bucketName;
     private String containerName;
 
     private LimitTesterS3() {
         super();
-    }
-
-    private void setEnv(ObjectStorageEnvironment env) {
-        this.env = env;
     }
 
     private void setBucketName(String bucketName) {
@@ -60,7 +57,8 @@ public class LimitTesterS3 {
         return result;
     }
 
-    private PutObjectResponse createDocumentAndVerifyMetaData(EnhancedObjectStorageService es, String bucketName, String containerName, String documentName, Map<String, String> userMetadataIn) {
+    private PutObjectResponse createDocumentAndVerifyMetaData(EnhancedObjectStorageService es, String bucketName,
+                                                              String containerName, String documentName, Map<String, String> userMetadataIn) {
         String objectPath = containerName + "/" + documentName;
 
         ObjectMapper objectMapper = new ObjectMapper();
@@ -108,7 +106,8 @@ public class LimitTesterS3 {
         return result;
     }
 
-    private PutObjectResponse createDocument(EnhancedObjectStorageService es, String bucketName, String objectPath, Map<String, String> userMetadataIn) {
+    private PutObjectResponse createDocument(EnhancedObjectStorageService es, String bucketName,
+                                             String objectPath, Map<String, String> userMetadataIn) {
         File file;
         try {
             file = createSampleFile();
@@ -265,7 +264,7 @@ Average = 34.009637049888084 msecs
             System.out.println(" Nr. of objects with marker \"" + marker + "\" = " + summaries.size());
 
             if (!summaries.isEmpty()) {
-                System.out.println(" first key is \"" + summaries.get(0).key() + "\"");
+                System.out.println(" first key is \"" + summaries.getFirst().key() + "\"");
             }
 
             continuationToken = result.nextContinuationToken();
@@ -310,7 +309,7 @@ Average = 34.009637049888084 msecs
                 if (listing.nextMarker() != null) {
                     nextMarker = listing.nextMarker();
                 } else if (!listing.contents().isEmpty()) {
-                    nextMarker = listing.contents().get(listing.contents().size() - 1).key();
+                    nextMarker = listing.contents().getLast().key();
                 }
 
                 loop++;
@@ -366,10 +365,10 @@ Average = 34.009637049888084 msecs
     static void main(String[] args) throws Exception {
 
         ObjectStorageEnvironment env = new ObjectStorageEnvironment();
+        String resourcePath = "res:s3/cred.json";
         env.readFromFileOrResource(resourcePath);
 
         LimitTesterS3 limitTester = new LimitTesterS3();
-        limitTester.setEnv(env);
         limitTester.setBucketName(env.getS3ClientConfigurationProperties().getBucketForSmokeTest());
         limitTester.setContainerName(env.getS3ClientConfigurationProperties().getFolderForSmokeTest());
 
